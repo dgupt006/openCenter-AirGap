@@ -44,19 +44,23 @@ components:
   required: true
   files:
   - source: assets/python-wheels/
-    target: '###ZARF_VAR_INSTALL_PATH###/python-wheels/'
+    target: '/opt/opencenter/python-wheels/'
     executable: false
   - source: assets/target-scripts/
-    target: '###ZARF_VAR_INSTALL_PATH###/target-scripts/'
+    target: '/opt/opencenter/target-scripts/'
     executable: true
   actions:
     onDeploy:
       after:
-      - cmd: 'python3 -m venv ###ZARF_VAR_INSTALL_PATH###/venv'
+      - cmd: 'python3 -m venv /opt/opencenter/venv'
         description: Create Python virtual environment
-      - cmd: '###ZARF_VAR_INSTALL_PATH###/venv/bin/pip install --no-index --find-links=###ZARF_VAR_INSTALL_PATH###/python-wheels/
+        template: true
+      - cmd: 'mkdir -p /opt/opencenter/python-wheels-flat && find /opt/opencenter/python-wheels
+          -type f -name ''*.whl'' -exec ln -sf {} /opt/opencenter/python-wheels-flat/
+          \; && /opt/opencenter/venv/bin/pip install --no-index --find-links=/opt/opencenter/python-wheels-flat/
           ansible jinja2 netaddr'
         description: Install Python dependencies
+        template: true
 # Component 2: terraform-providers
 # Dependencies: None
 # Independence: Fully independent, can deploy alone or skip for bare-metal
@@ -66,17 +70,19 @@ components:
   required: false
   files:
   - source: assets/terraform-mirror/
-    target: '###ZARF_VAR_INSTALL_PATH###/terraform-mirror/'
+    target: '/opt/opencenter/terraform-mirror/'
     executable: false
   actions:
     onDeploy:
       after:
-      - cmd: 'mkdir -p ###ZARF_VAR_INSTALL_PATH###/terraform-cache'
+      - cmd: 'mkdir -p /opt/opencenter/terraform-cache'
         description: Create Terraform cache directory
-      - cmd: "cat > /root/.terraformrc << 'EOF'\n\nplugin_cache_dir   = \"###ZARF_VAR_INSTALL_PATH###/terraform-cache\"\n\
-          disable_checkpoint = true\n\nprovider_installation {\n  filesystem_mirror {\n    path    = \"###ZARF_VAR_INSTALL_PATH###/terraform-mirror\"\
+        template: true
+      - cmd: "cat > /root/.terraformrc << 'EOF'\n\nplugin_cache_dir   = \"/opt/opencenter/terraform-cache\"\n\
+          disable_checkpoint = true\n\nprovider_installation {\n  filesystem_mirror {\n    path    = \"/opt/opencenter/terraform-mirror\"\
           \n    include = [\"*/*\"]\n  }\n  direct {\n    exclude = [\"*/*\"]\n  }\n}\n\nEOF"
         description: Configure Terraform filesystem mirror
+        template: true
 # Component 3: kubespray-core
 # Dependencies: bootstrap-tools (logical, for Python venv used later by Kubespray)
 # Independence: Can deploy independently (only copies files, no runtime dependency)
@@ -86,16 +92,16 @@ components:
   required: true
   files:
   - source: assets/kubespray/
-    target: '###ZARF_VAR_INSTALL_PATH###/kubespray/'
+    target: '/opt/opencenter/kubespray/'
     executable: false
   - source: assets/k8s-binaries/
-    target: '###ZARF_VAR_INSTALL_PATH###/k8s-binaries/'
+    target: '/opt/opencenter/k8s-binaries/'
     executable: false
   - source: assets/repos/
-    target: '###ZARF_VAR_INSTALL_PATH###/repos/'
+    target: '/opt/opencenter/repos/'
     executable: false
   - source: assets/playbook/
-    target: '###ZARF_VAR_INSTALL_PATH###/playbook/'
+    target: '/opt/opencenter/playbook/'
     executable: false
 # Component 4: k8s-images
 # Dependencies: None
@@ -108,13 +114,14 @@ components:
     onDeploy:
       before:
       - cmd: |
-          if [ -d "###ZARF_VAR_INSTALL_PATH###/images" ] && [ "$(ls -A ###ZARF_VAR_INSTALL_PATH###/images 2>/dev/null)" ]; then
-            podman ps -q -f name=local-registry | grep . || podman run -d -p ###ZARF_VAR_REGISTRY_PORT###:5000 -v /var/lib/registry:/var/lib/registry --restart=always --name local-registry registry:2.8.3
-            ###ZARF_VAR_INSTALL_PATH###/target-scripts/load-push-all-images.sh
+          if [ -d "/opt/opencenter/images" ] && [ "$(ls -A /opt/opencenter/images 2>/dev/null)" ]; then
+            podman ps -q -f name=local-registry | grep . || podman run -d -p 35000:5000 -v /var/lib/registry:/var/lib/registry --restart=always --name local-registry registry:2.8.3
+            /opt/opencenter/target-scripts/load-push-all-images.sh
           else
             echo "No images directory found, skipping image loading"
           fi
         description: Load images if available
+        template: true
 # Component 5: deploy-cluster
 # Dependencies: bootstrap-tools (needs target-scripts), kubespray-core (needs playbooks)
 # Independence: Cannot deploy independently, requires prerequisites
@@ -125,6 +132,7 @@ components:
   actions:
     onDeploy:
       after:
-      - cmd: '###ZARF_VAR_INSTALL_PATH###/target-scripts/setup-all.sh'
+      - cmd: '/opt/opencenter/target-scripts/setup-all.sh'
         description: Setup bastion services (nginx, registry, Python)
-        dir: '###ZARF_VAR_INSTALL_PATH###'
+        template: true
+        dir: '/opt/opencenter/target-scripts'

@@ -38,6 +38,11 @@ check_completion_marker() {
     local marker_file="${PROJECT_ROOT}/build/.completed/collect_kubespray_offline"
     
     if [ -f "${marker_file}" ]; then
+        if [ ! -d "${KUBESPRAY_OFFLINE_DIR}/outputs" ]; then
+            log_info "Completion marker is stale; outputs directory is missing"
+            rm -f "${marker_file}"
+            return 1
+        fi
         log_info "Step already completed (marker found: ${marker_file})"
         log_info "Skipping kubespray-offline collection"
         log_info "To force re-run, delete: ${marker_file}"

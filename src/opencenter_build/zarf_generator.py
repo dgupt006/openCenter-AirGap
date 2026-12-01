@@ -260,7 +260,26 @@ provider_installation {
 
                 manifest = read_manifest(manifest_path)
                 for repo in manifest.repositories:
-                    repos_list.append(f"{repo.url}@{repo.ref}")
+                    ref = repo.ref
+                    # Zarf resolves repository refs as tags.  Mutable branch
+                    # names such as master/main (and the default HEAD) are
+                    # therefore not valid package refs.  Pin a checked-out
+                    # local repository to its commit so package creation is
+                    # reproducible and does not depend on a tag existing.
+                    if ref in {"HEAD", "master", "main"}:
+                        local_repo = Path("build") / repo.name
+                        git_dir = local_repo / ".git"
+                        if git_dir.exists():
+                            import subprocess
+
+                            result = subprocess.run(
+                                ["git", "-C", str(local_repo), "rev-parse", "HEAD"],
+                                capture_output=True,
+                                text=True,
+                                check=True,
+                            )
+                            ref = result.stdout.strip()
+                    repos_list.append(f"{repo.url}@{ref}")
             except Exception:
                 # If manifest read fails, return empty component
                 pass

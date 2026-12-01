@@ -5,6 +5,7 @@ a modern, user-friendly command-line experience.
 """
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -955,7 +956,7 @@ def build(
                 return {"lists": "", "status": "error", "reason": "kubespray_not_found"}
 
             # Check if generate_list.sh exists
-            generate_script = kubespray_dir / "contrib/offline/generate_list.sh"
+            generate_script = (kubespray_dir / "contrib/offline/generate_list.sh").resolve()
             if not generate_script.exists():
                 console.print(f"  [red]✗[/red] generate_list.sh not found in {kubespray_dir}")
                 return {"lists": "", "status": "error", "reason": "generate_script_not_found"}
@@ -968,7 +969,14 @@ def build(
 
                 result = subprocess.run(
                     ["bash", str(generate_script)],
-                    cwd=str(kubespray_dir / "contrib/offline"),
+                    cwd=str(generate_script.parent),
+                    # Kubespray invokes ansible-playbook by name. Preserve the
+                    # active virtualenv even when the CLI was started via its
+                    # absolute path rather than through an activated shell.
+                    env={
+                        **os.environ,
+                        "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}",
+                    },
                     capture_output=True,
                     text=True,
                     timeout=300,  # 5 minute timeout
@@ -1144,6 +1152,45 @@ def build(
             console.print(f"  [green]✓[/green] Organized {asset_count} asset files")
             return {"assets": str(assets_dir), "count": str(asset_count)}
 
+        def collect_kubespray_offline() -> dict[str, str]:
+            """Download and organize the offline Kubespray payload required by Zarf."""
+            console.print("  [cyan]Collecting Kubespray offline assets...[/cyan]")
+            # The build workspace is separate from the source checkout.  Copy the
+            # repository's build scripts into it because they derive PROJECT_ROOT
+            # from their own location.
+            import shutil
+            source_scripts = Path(__file__).resolve().parents[2] / "scripts"
+            workspace_scripts = Path("scripts")
+            if source_scripts.exists():
+                shutil.copytree(source_scripts, workspace_scripts, dirs_exist_ok=True)
+            script = (workspace_scripts / "build/collect_kubespray_offline.sh").resolve()
+            organizer = (workspace_scripts / "build/organize_assets_for_zarf.sh").resolve()
+            if not script.exists() or not organizer.exists():
+                return {"assets": "", "status": "error", "reason": "offline_asset_scripts_missing"}
+            env = {
+                **os.environ,
+                "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+            try:
+                for command in (["bash", str(script)], ["bash", str(organizer)]):
+                    result = subprocess.run(command, cwd=str(Path.cwd()), env=env,
+                                            capture_output=True, text=True, timeout=3600)
+                    if result.returncode != 0:
+                        console.print(f"  [red]✗[/red] Offline asset collection failed")
+                        console.print(result.stderr or result.stdout)
+                        return {"assets": "", "status": "failed", "error": result.stderr or result.stdout}
+                wheels = Path("assets/python-wheels")
+                scripts = Path("assets/target-scripts")
+                if not wheels.is_dir() or not any(wheels.iterdir()) or not scripts.is_dir() or not any(scripts.iterdir()):
+                    return {"assets": "", "status": "failed", "reason": "offline_assets_incomplete"}
+                count = sum(1 for path in Path("assets").rglob("*") if path.is_file())
+                console.print(f"  [green]✓[/green] Collected {count} offline asset files")
+                return {"assets": "assets", "status": "completed", "count": str(count)}
+            except subprocess.TimeoutExpired:
+                return {"assets": "", "status": "timeout"}
+            except Exception as exc:
+                return {"assets": "", "status": "error", "error": str(exc)}
+
         def generate_zarf_yaml() -> dict[str, str]:
             """Generate zarf.yaml from build configuration."""
             console.print("  [cyan]Generating zarf.yaml...[/cyan]")
@@ -1200,7 +1247,11 @@ def build(
                 console.print(
                     f"  [cyan]Install zarf: https://docs.zarf.dev/getting-started/install/[/cyan]"
                 )
-                return {"package": "", "status": "skipped", "reason": "zarf_cli_not_found"}
+                return {
+                    "package": "",
+                    "status": "failed",
+                    "error": "Zarf CLI is required to create the air-gap package but was not found in PATH",
+                }
 
             # Create package with zarf CLI
             dist_dir = Path("dist")
@@ -1231,7 +1282,11 @@ def build(
                     console.print(
                         f"  [yellow]⚠[/yellow] Package created but not found in {dist_dir}"
                     )
-                    return {"package": "", "status": "unknown"}
+                    return {
+                        "package": "",
+                        "status": "failed",
+                        "error": f"Zarf completed without producing a package in {dist_dir}",
+                    }
 
             except subprocess.TimeoutExpired:
                 console.print(f"  [red]✗[/red] Zarf package creation timed out")
@@ -1264,6 +1319,7 @@ def build(
         orchestrator.register_step_handler("scan_repositories", scan_repositories)
         orchestrator.register_step_handler("collect_helm_charts", collect_helm_charts)
         orchestrator.register_step_handler("generate_kubespray_lists", generate_kubespray_lists)
+        orchestrator.register_step_handler("collect_kubespray_offline", collect_kubespray_offline)
         orchestrator.register_step_handler("mirror_terraform_providers", mirror_terraform_providers)
         orchestrator.register_step_handler("organize_assets", organize_assets)
         orchestrator.register_step_handler("generate_zarf_yaml", generate_zarf_yaml)
