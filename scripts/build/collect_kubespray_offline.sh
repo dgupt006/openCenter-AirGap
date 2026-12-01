@@ -123,6 +123,14 @@ run_download_all() {
         exit 1
     fi
     
+    # Extra OS packages the air-gap nodes need beyond Kubespray's own list
+    # (e.g. what openstack/ansible-hardening installs). kubespray-offline
+    # collects every pkglist/<os>/**/*.txt into the offline apt/yum repo.
+    if [ -d "${PROJECT_ROOT}/config/offline-packages" ]; then
+        cp -r "${PROJECT_ROOT}/config/offline-packages/." pkglist/
+        log_info "Added extra package lists from config/offline-packages"
+    fi
+
     # Make script executable
     chmod +x download-all.sh
     

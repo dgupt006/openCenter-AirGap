@@ -1,0 +1,158 @@
+---
+# Air-gap node preparation, run before offline-repo.yml and cluster.yml.
+#
+# 1. Online apt sources
+#    kubespray-offline's offline-repo role only removes the legacy
+#    /etc/apt/sources.list. Ubuntu 24.04 cloud images keep their sources in
+#    /etc/apt/sources.list.d/*.sources|*.list, which are unreachable in a
+#    disconnected zone and make every `apt update` fail or stall. Move them to
+#    /etc/apt/sources.list.d.airgap-disabled/ (reversible, nothing deleted).
+#    Revert: mv /etc/apt/sources.list.d.airgap-disabled/* /etc/apt/sources.list.d/
+#
+# 2. Calico workload gateway route
+#    Calico gives every pod the gateway 169.254.1.1 and relies on host
+#    proxy-ARP to answer for it. Linux only answers proxy-ARP for addresses it
+#    has a route to, so on nodes without a default route (typical air-gap)
+#    pods cannot reach anything, not even their own node. A link-scope host
+#    route for 169.254.1.1 on the primary interface fixes this without adding
+#    any egress path. Persisted via a netplan drop-in when netplan is in use.
+#
+# 3. Site DNS domains (optional)
+#    When airgap_site_dns (a nameserver) and airgap_site_dns_domains (the
+#    cluster domain, internal endpoint names, ...) are set, systemd-resolved
+#    routes exactly those domains to the site DNS. Pods using the host network
+#    with dnsPolicy Default (e.g. Cinder CSI node plugin) and node tooling then
+#    resolve them; cluster pods use Kubespray's coredns/nodelocaldns zones.
+#
+# Variables:
+#   airgap_disable_online_apt_sources: true
+#   airgap_calico_gateway_route: true
+#   airgap_site_dns: ""            (e.g. 10.253.0.10)
+#   airgap_site_dns_domains: []    (e.g. [airgap-dfw3.dfw3.opencenter.test])
+- name: Air-gap node preparation
+  hosts: k8s_cluster
+  become: true
+  gather_facts: false
+  vars:
+    airgap_disable_online_apt_sources: true
+    airgap_calico_gateway_route: true
+    airgap_site_dns: ""
+    airgap_site_dns_domains: []
+    airgap_apt_disabled_dir: /etc/apt/sources.list.d.airgap-disabled
+  tasks:
+    - name: Detect OS family
+      ansible.builtin.setup:
+        gather_subset: ["!all", "!min", "distribution"]
+
+    - name: Disable online apt sources
+      when:
+        - airgap_disable_online_apt_sources | bool
+        - ansible_os_family == "Debian"
+      block:
+        - name: Create disabled-sources directory
+          ansible.builtin.file:
+            path: "{{ airgap_apt_disabled_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: Move online sources aside (keeps offline.list)
+          ansible.builtin.shell: |
+            set -eu
+            moved=0
+            for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+              [ -e "$f" ] || continue
+              [ "$(basename "$f")" = "offline.list" ] && continue
+              mv "$f" "{{ airgap_apt_disabled_dir }}/"
+              moved=1
+            done
+            echo "moved=$moved"
+          args:
+            executable: /bin/bash
+          register: airgap_apt_moved
+          changed_when: "'moved=1' in airgap_apt_moved.stdout"
+
+    - name: Calico gateway route for nodes without a default route
+      when: airgap_calico_gateway_route | bool
+      block:
+        - name: Check for a default route
+          ansible.builtin.command: ip -4 route show default
+          register: airgap_default_route
+          changed_when: false
+
+        - name: Find the interface holding ansible_host
+          ansible.builtin.shell: >-
+            ip -o -4 addr show |
+            awk -v ip="{{ ansible_host | default(inventory_hostname) }}"
+            '{ split($4, a, "/"); if (a[1] == ip) { print $2; exit } }'
+          args:
+            executable: /bin/bash
+          register: airgap_primary_if
+          changed_when: false
+          failed_when: airgap_primary_if.stdout | length == 0
+          when: airgap_default_route.stdout | length == 0
+
+        - name: Check for netplan
+          ansible.builtin.stat:
+            path: /etc/netplan
+          register: airgap_netplan_dir
+          when: airgap_default_route.stdout | length == 0
+
+        - name: Persist route with a netplan drop-in
+          ansible.builtin.copy:
+            dest: /etc/netplan/60-calico-proxyarp-gateway.yaml
+            mode: "0600"
+            content: |
+              # Managed by openCenter-AirGap node-prep.yml (Calico proxy-ARP gateway)
+              network:
+                version: 2
+                ethernets:
+                  {{ airgap_primary_if.stdout }}:
+                    routes:
+                      - to: 169.254.1.1/32
+                        scope: link
+          register: airgap_netplan_dropin
+          when:
+            - airgap_default_route.stdout | length == 0
+            - airgap_netplan_dir.stat.isdir | default(false)
+
+        - name: Validate netplan configuration
+          ansible.builtin.command: netplan generate
+          changed_when: false
+          when:
+            - airgap_default_route.stdout | length == 0
+            - airgap_netplan_dropin is changed
+
+        - name: Apply the route now (no netplan apply on live nodes)
+          ansible.builtin.command: >-
+            ip route replace 169.254.1.1/32 dev {{ airgap_primary_if.stdout }} scope link
+          changed_when: true
+          when: airgap_default_route.stdout | length == 0
+
+    - name: Route site DNS domains to the site DNS server
+      when:
+        - airgap_site_dns | length > 0
+        - airgap_site_dns_domains | length > 0
+      block:
+        # Absent on a fresh Ubuntu image (Kubespray creates it later).
+        - name: systemd-resolved drop-in directory
+          ansible.builtin.file:
+            path: /etc/systemd/resolved.conf.d
+            state: directory
+            mode: "0755"
+
+        - name: systemd-resolved drop-in for site domains
+          ansible.builtin.copy:
+            dest: /etc/systemd/resolved.conf.d/60-airgap-site-dns.conf
+            mode: "0644"
+            content: |
+              # Managed by openCenter-AirGap node-prep.yml
+              [Resolve]
+              DNS={{ airgap_site_dns }}
+              Domains={{ airgap_site_dns_domains | map('regex_replace', '^', '~') | join(' ') }}
+          register: airgap_resolved_dropin
+
+        - name: Restart systemd-resolved
+          ansible.builtin.systemd:
+            name: systemd-resolved
+            state: restarted
+          when: airgap_resolved_dropin is changed

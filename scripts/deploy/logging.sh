@@ -45,7 +45,7 @@ error_trap_handler() {
             local line_info
             line_info=$(caller ${frame})
             log_error "  ${line_info}"
-            ((frame++))
+            frame=$((frame + 1))
         done
         
         log_error "=========================================="
@@ -127,6 +127,12 @@ log_error() {
     _log "ERROR" "$@"
 }
 
+# Section header used by deployment scripts (e.g. deploy_kubespray.sh)
+log_step() {
+    echo ""
+    _log "INFO" "[STEP] $*"
+}
+
 # Log command execution with output capture
 # Usage: log_command "description" command args...
 log_command() {
@@ -140,9 +146,19 @@ log_command() {
     local start_time
     start_time=$(date +%s)
     
-    # Create temporary files for stdout and stderr
-    local stdout_file="${DEPLOYMENT_LOG_DIR}/cmd_stdout_$$.tmp"
-    local stderr_file="${DEPLOYMENT_LOG_DIR}/cmd_stderr_$$.tmp"
+    # Capture stdout/stderr. When init_logging has run, keep the output next
+    # to the deployment log so long-running commands (Ansible) stay
+    # inspectable; otherwise use a throwaway temp directory.
+    local keep_output=true
+    local out_dir="${DEPLOYMENT_LOG_DIR:-}"
+    if [[ -z "${out_dir}" ]]; then
+        keep_output=false
+        out_dir="$(mktemp -d)"
+    fi
+    local slug
+    slug=$(echo "${description}" | tr -c '[:alnum:]' '_' | tr -s '_')
+    local stdout_file="${out_dir}/cmd_${slug}$$.stdout.log"
+    local stderr_file="${out_dir}/cmd_${slug}$$.stderr.log"
     
     # Execute command and capture output
     local exit_code=0
@@ -179,8 +195,11 @@ log_command() {
         fi
     fi
     
-    # Clean up temporary files
-    rm -f "${stdout_file}" "${stderr_file}"
+    if [[ "${keep_output}" == "true" ]]; then
+        log_info "Output: ${stdout_file}"
+    else
+        rm -rf "${out_dir}"
+    fi
     
     if [[ ${exit_code} -eq 0 ]]; then
         log_info "Completed: ${description} (${duration}s)"
@@ -266,7 +285,7 @@ log_error_context() {
                 break
             fi
             log_error "  ${line_info}"
-            ((frame++)) || true
+            frame=$((frame + 1)) || true
         done
     fi
 }
