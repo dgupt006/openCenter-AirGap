@@ -21,6 +21,7 @@ assets/
 terraform.tfstate
 terraform.tfstate.backup
 *.tfvars
+scripts/lab/disposable.local.env
 
 # Python
 __pycache__/

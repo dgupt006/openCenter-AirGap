@@ -80,6 +80,9 @@ kube_version: 1.35.4
 # the Zarf agent runs in the cluster (no in-cluster registry or storage).
 zarf_version: 1.0.1
 
+# Immutable tag; the former stable/2025.1 branch was retired upstream.
+ansible_hardening_ref: 2025.1-eom
+
 # Containers that run on the bastion itself, shipped as image tarballs.
 bastion_images:
   gitea: docker.io/gitea/gitea:1.27.3-rootless

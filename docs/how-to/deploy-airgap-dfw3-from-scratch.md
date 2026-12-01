@@ -1,25 +1,162 @@
 # Deploy the DFW3 air-gap environment from scratch
 
-This runbook tears down the airgap-dfw3 cluster, builds a fresh bundle, and
-deploys a fresh cluster and the openCenter platform from that bundle. It
-matches the flow tested on 2026-11-24 (bundle v9: 6 nodes, 43 Kustomizations
-and 13 HelmReleases Ready).
+The supported lab workflow creates a complete disposable environment with
+Terraform, builds a fresh binary and bundle on a connected builder, transfers
+and verifies that bundle over the private network, and deploys it from a blank
+bastion to six disconnected Kubernetes nodes. The workflow has passed two
+complete destroy/recreate cycles: 6 nodes, 43 Flux Kustomizations and 13
+HelmReleases Ready, with every endpoint verified.
+
+The short scripts in `scripts/lab/` are the source of truth. Do not manually
+rebuild the fixed DFW3 VMs for a disposable-lab test, and do not use
+`scripts/lab/teardown.sh` on the Terraform environment.
 
 Where each step runs:
 
 | Where | What |
 |---|---|
-| **Workstation** | OpenStack CLI profile `keystone-dfw3`, the openCenter-AirGap repo, openCenter-cli rc08 |
-| **Builder VM** (connected) | Builds the bundle in `/opt/opencenter/airgap-build/source-v2` and transfers it to the bastion |
-| **Bastion** (disconnected) | Receives the verified bundle; its node-facing IP is `10.253.0.10` in this example |
+| **Workstation** | Runs Terraform/OpenTofu, OpenStack CLI and every `scripts/lab/` entry point |
+| **Builder VM** (connected) | Builds from the exact committed ref synced by `sync-to-builder.sh` |
+| **Bastion** | Receives the checksum-verified bundle over the private network and deploys to the isolated nodes |
+| **Cluster** | Three Terraform-owned control planes and three workers on the isolated network |
 
-Typical times: bundle build about 30 min; teardown about 25 min (it can run
-during the build); bastion package and mirroring about 11 min;
-`deploy_cluster.sh` about 13 min; `deploy_services.sh` about 20 min.
+Times vary with OpenStack and download performance. A complete destroy,
+recreate, fresh collection/build and offline deployment can exceed one hour.
+Follow the logs below instead of using a fixed elapsed-time assumption.
 
 ---
 
-## Part A: build the lab from nothing (first time, or a full reset)
+## Supported disposable workflow
+
+### 0. Configure once
+
+Run from the repository on the workstation:
+
+```bash
+cp scripts/lab/disposable.env scripts/lab/disposable.local.env
+# Edit disposable.local.env and set EXTERNAL_NETWORK, BUILDER_NETWORK and IMAGE.
+# Set EXTERNAL_SUBNET_ID only when the external network requires it.
+```
+
+The generated environment is deliberately outside the repository:
+
+```bash
+export LAB_ENV="$HOME/.config/opencenter-airgap-disposable/generated/lab.env"
+```
+
+Keep `LAB_ENV` exported for every command after creation. Without it, the
+scripts use the fixed-lab defaults.
+
+### 1. Create all infrastructure from scratch
+
+```bash
+bash scripts/lab/create-disposable-lab.sh
+export LAB_ENV="$HOME/.config/opencenter-airgap-disposable/generated/lab.env"
+```
+
+Terraform owns the builder, bastion, three controllers, three workers,
+network/subnet, security groups, key pair, floating IP, 150 GiB bastion data
+volume and six Swift containers. Creation refuses to continue when Terraform
+state is non-empty.
+
+### 2. Sync committed source and build a fresh bundle
+
+```bash
+bash scripts/lab/sync-to-builder.sh HEAD
+bash scripts/lab/build-bundle.sh --recollect
+```
+
+`sync-to-builder.sh` uses `git archive`, so only committed code is built, and
+verifies every transferred file. `--recollect` invalidates the offline-package
+collection marker, rebuilds the binary and bundle, rejects stale packages,
+checks the image/chart lock, verifies `SHA256SUMS`, transfers `dist/` directly
+from builder to bastion, and verifies the checksums again on the bastion.
+
+Use `bash scripts/lab/build-bundle.sh` when offline package inputs have not
+changed. Use `--verify` only to validate the most recent completed build; it
+does not create a new bundle.
+
+### 3. Bootstrap the blank bastion
+
+```bash
+bash scripts/lab/bootstrap-disposable.sh
+```
+
+This installs the bastion package and creates the cluster configuration,
+passwords, restricted OpenStack application credential, S3 credentials, node
+SSH key and pre-provisioned API VIP. It also keeps registry and temporary Zarf
+data on the 150 GiB data volume rather than the root disk.
+
+### 4. Deploy offline and follow it live
+
+```bash
+bash scripts/lab/deploy-all.sh --offline
+```
+
+The deployment is detached on the bastion so an SSH disconnect cannot stop
+it, while the workstation command follows its progress. Reattach without
+starting another run:
+
+```bash
+bash scripts/lab/deploy-all.sh --follow
+```
+
+Do not recreate healthy VMs when a later stage fails. Fix the failing stage
+and rerun `deploy-all.sh`; cluster and service scripts resume completed work.
+
+### 5. Verify the result
+
+```bash
+bash scripts/lab/verify.sh
+```
+
+Success ends with `ALL CHECKS PASSED` after checking six Ready nodes, every
+Flux object, all pods, Keycloak, absence of in-cluster Zarf resources, site
+DNS and all HTTPS endpoints.
+
+### 6. Logs and status
+
+The main detached log and stage logs are on the bastion:
+
+```bash
+tail -f /tmp/lab-deploy.log
+tail -f /tmp/deploy-cluster-kubespray.log
+tail -f /tmp/deploy-services-*.log
+```
+
+The builder log is `/opt/opencenter/airgap-build/logs/build.log` on the
+builder. To avoid `watch: Error opening terminal: unknown` through a
+non-interactive SSH helper, use `tail -f`, or a polling shell loop, instead of
+`watch`.
+
+### 7. Destroy everything and prove absence
+
+```bash
+bash scripts/lab/destroy-disposable-lab.sh --yes
+```
+
+This is intentionally destructive. Before deleting VMs it records Kubernetes
+CSI volume IDs and Octavia load balancers. It then destroys Terraform state,
+retries volumes after detach, removes prefix-matched project resources, and
+fails unless all of the following are absent:
+
+- every Terraform resource;
+- all recorded CSI volumes and disposable Octavia load balancers;
+- prefix-matched servers, networks, ports, named volumes and Swift containers.
+
+If destroy returns non-zero, resolve the resource it names and rerun destroy.
+Do not start a new create until destruction succeeds; create also refuses
+non-empty Terraform state.
+
+---
+
+## Legacy fixed-lab procedure (reference only)
+
+The remainder describes the older, manually managed `airgap-dfw3` lab. Keep it
+only for operating that existing fixed environment. It is not the supported
+Terraform disposable workflow above.
+
+## Part A: build the fixed lab manually
 
 Skip Part A if the inputs listed in section 0 already exist. Part A creates
 them: OpenStack networks, VMs, the bastion, credentials, the cluster config
@@ -200,7 +337,7 @@ and step 3b (VIP port). Continue with Part B from step 4.2.
 
 ---
 
-## Part B: rebuild with a fresh bundle (repeatable)
+## Part B: rebuild the legacy fixed lab
 
 ## 0. One-time inputs (already in place, kept across rebuilds)
 
@@ -522,7 +659,7 @@ sudo ip6tables -D OUTPUT -m owner --uid-owner $U -o lo -j ACCEPT
 
 | Symptom | Cause | Action |
 |---|---|---|
-| A pod stays `ContainerCreating`; events show `AttachVolume.Attach failed … failed to be attached within the allotted time` | Cloud side: Nova `compute_attach_volume Error` on a fresh Cinder volume. Seen on Loki and Harbor Redis, on different nodes. | On a fresh cluster the data is disposable. Delete the PVC and the pod; CSI provisions a new volume. If the HelmRelease already failed: `flux reconcile hr <name> -n <ns> --reset --force`, then rerun 4.5. Report it to the DFW3 cloud team. |
+| A pod stays `ContainerCreating`; events show `AttachVolume.Attach failed … failed to be attached within the allotted time` | Cloud side: Nova `compute_attach_volume Error` on a fresh Cinder volume. Seen on Loki, Harbor Redis and Tempo, on different nodes and runs. | On a fresh cluster the data is disposable. Delete the affected PVC and pod; CSI provisions a new volume. Run `flux reconcile hr <name> -n <ns> --reset --force`, then rerun only the services stage (`deploy_services.sh`, or `deploy-all.sh` to resume). Do not rebuild VMs or Kubernetes. Report it to the DFW3 cloud team. |
 | A server is in `ERROR` after rebuild (`libvirtError`) | Hypervisor fault (cp1) | Rebuild that server again (2b) |
 | `deploy_services.sh` reports "not Ready after 60m" | Usually the issue above, or a HelmRelease that failed while waiting on something else | `flux get all -A --status-selector ready=false`, fix the cause, `flux reconcile hr … --reset --force`, rerun 4.5 |
 | `cluster service storage apply` fails with `connection reset by peer` | Transient Swift network error | Rerun the command for that service |
