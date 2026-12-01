@@ -106,6 +106,12 @@ def generate_inventory(nodes: Dict[str, Any], cluster_name: str = "mycluster") -
                     'hosts': {}
                 },
                 'kube_node': {
+                    # Same as gitops-base iac/provider/kubespray/hosts.tpl:
+                    # openCenter services select workers by this label
+                    # (e.g. the Envoy Gateway proxy DaemonSet).
+                    'vars': {
+                        'node_labels': {'node-role.kubernetes.io/worker': 'worker'}
+                    },
                     'hosts': {}
                 },
                 'etcd': {

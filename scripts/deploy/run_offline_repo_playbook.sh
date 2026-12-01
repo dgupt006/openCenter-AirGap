@@ -44,11 +44,16 @@ if [ ! -f "${INVENTORY_PATH}/group_vars/all/offline.yml" ]; then
     exit 1
 fi
 
-# Check if playbook exists
-PLAYBOOK_PATH="${INSTALL_PATH}/outputs/playbook/offline-repo.yml"
+# Check if playbook exists (Zarf layout: ${INSTALL_PATH}/offline; legacy: outputs/)
+if [ -z "${OUTPUTS_DIR:-}" ]; then
+    OUTPUTS_DIR="${INSTALL_PATH}/offline"
+    if [ ! -d "${OUTPUTS_DIR}" ] && [ -d "${INSTALL_PATH}/outputs" ]; then
+        OUTPUTS_DIR="${INSTALL_PATH}/outputs"
+    fi
+fi
+PLAYBOOK_PATH="${OUTPUTS_DIR}/playbook/offline-repo.yml"
 if [ ! -f "${PLAYBOOK_PATH}" ]; then
     log_error "Playbook not found: ${PLAYBOOK_PATH}"
-    log_error "Expected location: ${INSTALL_PATH}/outputs/playbook/offline-repo.yml"
     exit 1
 fi
 

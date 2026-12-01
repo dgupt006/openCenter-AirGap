@@ -96,16 +96,33 @@ if [ ! -f "${INVENTORY_PATH}/group_vars/all/offline.yml" ]; then
 fi
 log_info "✓ offline.yml found"
 
-PLAYBOOK_PATH="${INSTALL_PATH}/outputs/playbook/offline-repo.yml"
+# kubespray-offline payload: ${INSTALL_PATH}/offline (Zarf layout) or legacy outputs/
+if [ -z "${OUTPUTS_DIR:-}" ]; then
+    OUTPUTS_DIR="${INSTALL_PATH}/offline"
+    if [ ! -d "${OUTPUTS_DIR}" ] && [ -d "${INSTALL_PATH}/outputs" ]; then
+        OUTPUTS_DIR="${INSTALL_PATH}/outputs"
+    fi
+fi
+
+PLAYBOOK_PATH="${OUTPUTS_DIR}/playbook/offline-repo.yml"
 if [ ! -f "${PLAYBOOK_PATH}" ]; then
     log_error "Playbook not found: ${PLAYBOOK_PATH}"
     exit 1
 fi
 log_info "✓ Playbook found"
 
-# Activate Python venv
+# Activate Python venv (setup-py.sh creates ~/.venv/${PY}; ~/.venv/kubespray is legacy)
 log_step "Activating Python environment..."
-VENV_PATH="${HOME}/.venv/kubespray"
+if [ -z "${VENV_PATH:-}" ]; then
+    VENV_PATH="${HOME}/.venv/kubespray"
+    if [ ! -d "${VENV_PATH}" ] && [ -f "${OUTPUTS_DIR}/pyver.sh" ]; then
+        # shellcheck disable=SC1091
+        PY_DETECTED=$(set +eu; source "${OUTPUTS_DIR}/pyver.sh" >/dev/null 2>&1; echo "${PY:-}") || true
+        if [ -n "${PY_DETECTED}" ] && [ -d "${HOME}/.venv/${PY_DETECTED}" ]; then
+            VENV_PATH="${HOME}/.venv/${PY_DETECTED}"
+        fi
+    fi
+fi
 if [ -d "${VENV_PATH}" ]; then
     log_info "Using Python venv: ${VENV_PATH}"
     # shellcheck disable=SC1091
@@ -210,7 +227,6 @@ fi
 log_step "Configuration complete!"
 log_info "Cluster nodes are now configured to use bastion offline repositories"
 log_info "Next step: Deploy Kubernetes cluster using Kubespray"
-log_info "  cd ${INSTALL_PATH}/kubespray"
-log_info "  ansible-playbook -i ${INVENTORY_PATH}/hosts.yaml --become cluster.yml"
+log_info "  ${SCRIPT_DIR:-$(dirname "$0")}/deploy_kubespray.sh --mode openstack --bastion-ip ${BASTION_IP} --inventory-path ${INVENTORY_PATH}"
 
 exit 0

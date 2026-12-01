@@ -1,0 +1,19 @@
+# Packages openstack/ansible-hardening (stable/2025.1, vars/debian.yml)
+# installs with its default settings. openCenter-cli runs that role when
+# opencenter.infrastructure.networking.security.os_hardening is true; online
+# it fetches them from Ubuntu mirrors, offline they must be in the bastion repo.
+auditd
+audispd-plugins
+libpwquality-common
+openssh-client
+openssh-server
+screen
+# security_rhel7_enable_aide: true
+aide
+aide-common
+# security_rhel7_enable_linux_security_module: true
+apparmor
+apparmor-profiles
+apparmor-utils
+# security_rhel7_enable_chrony: true
+chrony

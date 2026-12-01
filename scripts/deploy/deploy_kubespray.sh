@@ -33,6 +33,7 @@ SKIP_VENV_SETUP="${SKIP_VENV_SETUP:-false}"
 SKIP_INVENTORY="${SKIP_INVENTORY:-false}"
 SKIP_OFFLINE_REPO="${SKIP_OFFLINE_REPO:-false}"
 SKIP_CLUSTER_DEPLOY="${SKIP_CLUSTER_DEPLOY:-false}"
+SKIP_NODE_PREP="${SKIP_NODE_PREP:-false}"
 
 # Colors for output
 RED='\033[0;31m'
@@ -65,6 +66,7 @@ Common Options:
   --skip-extraction            Skip Kubespray extraction
   --skip-venv-setup            Skip Python venv setup
   --skip-inventory             Skip inventory generation
+  --skip-node-prep             Skip playbooks/node-prep.yml (air-gap node preparation)
   --skip-offline-repo          Skip offline-repo.yml playbook
   --skip-cluster-deploy        Skip cluster.yml deployment
   --help                       Show this help message
@@ -74,6 +76,11 @@ Environment Variables:
   BASTION_IP                   Same as --bastion-ip
   CLUSTER_NAME                 Same as --cluster-name
   DEPLOYMENT_MODE              Same as --mode
+  OUTPUTS_DIR                  kubespray-offline payload (default: \${INSTALL_PATH}/offline,
+                               falling back to \${INSTALL_PATH}/outputs)
+  KUBESPRAY_DIR                Extracted Kubespray (default: \${OUTPUTS_DIR}/kubespray-\${KUBESPRAY_VERSION})
+  VENV_PATH                    Python venv (default: ~/.venv/kubespray, else ~/.venv/\${PY} from pyver.sh)
+  LOG_DIR                      Deployment log root (default: /opt/opencenter/logs)
 
 Examples:
   # Bare-metal deployment
@@ -135,6 +142,10 @@ while [[ $# -gt 0 ]]; do
             SKIP_CLUSTER_DEPLOY="true"
             shift
             ;;
+        --skip-node-prep)
+            SKIP_NODE_PREP="true"
+            shift
+            ;;
         --help)
             usage
             exit 0
@@ -170,6 +181,9 @@ if [ "${DEPLOYMENT_MODE}" = "openstack" ] && [ -z "${INVENTORY_PATH}" ] && [ "${
     exit 1
 fi
 
+# Persistent per-run log directory (sets DEPLOYMENT_LOG_DIR used by log_command)
+init_logging
+
 # Display configuration
 log_info "Kubespray Deployment Configuration"
 log_info "  Mode: ${DEPLOYMENT_MODE}"
@@ -178,10 +192,51 @@ log_info "  Cluster name: ${CLUSTER_NAME}"
 log_info "  Install path: ${INSTALL_PATH}"
 
 # Set paths
-OUTPUTS_DIR="${INSTALL_PATH}/outputs"
-KUBESPRAY_DIR="${OUTPUTS_DIR}/kubespray-master"
-VENV_PATH="${HOME}/.venv/kubespray"
-SCRIPTS_DIR="${INSTALL_PATH}/scripts"
+# The Zarf package installs the kubespray-offline payload, in its native
+# layout, at ${INSTALL_PATH}/offline. ${INSTALL_PATH}/outputs is the legacy name.
+if [ -z "${OUTPUTS_DIR:-}" ]; then
+    OUTPUTS_DIR="${INSTALL_PATH}/offline"
+    if [ ! -d "${OUTPUTS_DIR}" ] && [ -d "${INSTALL_PATH}/outputs" ]; then
+        OUTPUTS_DIR="${INSTALL_PATH}/outputs"
+    fi
+fi
+
+# extract-kubespray.sh unpacks files/kubespray-${KUBESPRAY_VERSION}.tar.gz
+# into ${OUTPUTS_DIR}/kubespray-${KUBESPRAY_VERSION} (version from config.sh).
+if [ -z "${KUBESPRAY_DIR:-}" ]; then
+    KUBESPRAY_VERSION_DETECTED=""
+    if [ -f "${OUTPUTS_DIR}/config.sh" ]; then
+        KUBESPRAY_VERSION_DETECTED=$(
+            # shellcheck disable=SC1091
+            set +eu; cd "${OUTPUTS_DIR}" && source ./config.sh >/dev/null 2>&1; echo "${KUBESPRAY_VERSION:-}"
+        ) || true
+    fi
+    if [ -n "${KUBESPRAY_VERSION_DETECTED}" ]; then
+        KUBESPRAY_DIR="${OUTPUTS_DIR}/kubespray-${KUBESPRAY_VERSION_DETECTED}"
+    else
+        KUBESPRAY_DIR="${OUTPUTS_DIR}/kubespray-master"
+    fi
+fi
+
+# setup-py.sh/venv.sh create ~/.venv/${PY} (PY from pyver.sh, e.g. 3.12).
+if [ -z "${VENV_PATH:-}" ]; then
+    VENV_PATH="${HOME}/.venv/kubespray"
+    if [ ! -d "${VENV_PATH}" ] && [ -f "${OUTPUTS_DIR}/pyver.sh" ]; then
+        PY_DETECTED=$(
+            # shellcheck disable=SC1091
+            set +eu; source "${OUTPUTS_DIR}/pyver.sh" >/dev/null 2>&1; echo "${PY:-}"
+        ) || true
+        if [ -n "${PY_DETECTED}" ] && [ -d "${HOME}/.venv/${PY_DETECTED}" ]; then
+            VENV_PATH="${HOME}/.venv/${PY_DETECTED}"
+        fi
+    fi
+fi
+
+# Packaged deploy scripts live next to this script (Zarf: ${INSTALL_PATH}/scripts).
+SCRIPTS_DIR="${SCRIPTS_DIR:-${SCRIPT_DIR}}"
+log_info "  Offline payload: ${OUTPUTS_DIR}"
+log_info "  Kubespray: ${KUBESPRAY_DIR}"
+log_info "  Python venv: ${VENV_PATH}"
 
 # Set inventory path if not provided
 if [ -z "${INVENTORY_PATH}" ]; then
@@ -200,13 +255,22 @@ if [ "${SKIP_EXTRACTION}" = "false" ]; then
     
     cd "${OUTPUTS_DIR}"
     
-    if [ ! -f "target-scripts/extract-kubespray.sh" ]; then
-        log_error "extract-kubespray.sh not found at: ${OUTPUTS_DIR}/target-scripts/extract-kubespray.sh"
+    # kubespray-offline ships extract-kubespray.sh at the outputs root; it
+    # resolves files/ relative to its own directory.
+    EXTRACT_SCRIPT=""
+    for candidate in "./extract-kubespray.sh" "./target-scripts/extract-kubespray.sh"; do
+        if [ -f "${candidate}" ]; then
+            EXTRACT_SCRIPT="${candidate}"
+            break
+        fi
+    done
+    if [ -z "${EXTRACT_SCRIPT}" ]; then
+        log_error "extract-kubespray.sh not found in: ${OUTPUTS_DIR}"
         exit 1
     fi
     
-    log_info "Executing extract-kubespray.sh..."
-    if ./target-scripts/extract-kubespray.sh; then
+    log_info "Executing ${EXTRACT_SCRIPT}..."
+    if bash "${EXTRACT_SCRIPT}"; then
         log_info "✓ Kubespray extracted successfully"
     else
         log_error "Failed to extract Kubespray"
@@ -391,6 +455,26 @@ else
     fi
 fi
 
+# Step 4b: Air-gap node preparation (online apt sources, Calico gateway route)
+if [ "${SKIP_NODE_PREP}" = "false" ]; then
+    log_step "Step 4b: Prepare nodes for air-gapped operation"
+    NODE_PREP_PLAYBOOK="${SCRIPT_DIR}/playbooks/node-prep.yml"
+    if [ ! -f "${NODE_PREP_PLAYBOOK}" ]; then
+        log_error "node-prep playbook not found: ${NODE_PREP_PLAYBOOK}"
+        exit 1
+    fi
+    if log_command "Ansible node-prep playbook" \
+        "ansible-playbook -i ${INVENTORY_PATH}/hosts.yaml ${NODE_PREP_PLAYBOOK}"; then
+        log_info "✓ Nodes prepared for air-gapped operation"
+    else
+        log_error_context "Ansible" "node-prep.yml" "node-prep playbook failed" \
+            "Check Ansible output for details"
+        exit 1
+    fi
+else
+    log_step "Step 4b: Node preparation (SKIPPED)"
+fi
+
 # Step 5: Run offline-repo.yml playbook
 if [ "${SKIP_OFFLINE_REPO}" = "false" ]; then
     log_step "Step 5: Configure nodes for offline operation"
@@ -474,6 +558,14 @@ if [ -f "${KUBECONFIG_SRC}" ]; then
     
     # Verify cluster access
     export KUBECONFIG="${KUBECONFIG_DEST}"
+    
+    # The bastion has no kubectl by default; kubectl_localhost (offline.yml)
+    # makes Kubespray drop one into the artifacts directory.
+    if ! command -v kubectl &> /dev/null && [ -x "${INVENTORY_PATH}/artifacts/kubectl" ]; then
+        export PATH="${INVENTORY_PATH}/artifacts:${PATH}"
+        log_info "Using kubectl from ${INVENTORY_PATH}/artifacts"
+        log_info "  Install it with: sudo install -m 0755 ${INVENTORY_PATH}/artifacts/kubectl /usr/local/bin/kubectl"
+    fi
     
     log_info "Verifying cluster access..."
     if kubectl cluster-info &> /dev/null; then

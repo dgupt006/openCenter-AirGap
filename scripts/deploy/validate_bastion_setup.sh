@@ -5,7 +5,24 @@ set -euo pipefail
 # Verifies that setup-all.sh executed correctly
 
 INSTALL_PATH="${INSTALL_PATH:-/opt/opencenter}"
-OUTPUTS_DIR="${INSTALL_PATH}/outputs"
+# kubespray-offline payload: ${INSTALL_PATH}/offline (Zarf layout) or legacy outputs/
+if [ -z "${OUTPUTS_DIR:-}" ]; then
+    OUTPUTS_DIR="${INSTALL_PATH}/offline"
+    if [ ! -d "${OUTPUTS_DIR}" ] && [ -d "${INSTALL_PATH}/outputs" ]; then
+        OUTPUTS_DIR="${INSTALL_PATH}/outputs"
+    fi
+fi
+# setup-py.sh creates ~/.venv/${PY} (PY from pyver.sh); ~/.venv/kubespray is the legacy name
+if [ -z "${VENV_PATH:-}" ]; then
+    VENV_PATH="${HOME}/.venv/kubespray"
+    if [ ! -d "${VENV_PATH}" ] && [ -f "${OUTPUTS_DIR}/pyver.sh" ]; then
+        # shellcheck disable=SC1091
+        PY_DETECTED=$(set +eu; source "${OUTPUTS_DIR}/pyver.sh" >/dev/null 2>&1; echo "${PY:-}") || true
+        if [ -n "${PY_DETECTED}" ] && [ -d "${HOME}/.venv/${PY_DETECTED}" ]; then
+            VENV_PATH="${HOME}/.venv/${PY_DETECTED}"
+        fi
+    fi
+fi
 REGISTRY_PORT="${REGISTRY_PORT:-35000}"
 NGINX_PORT="${NGINX_PORT:-80}"
 
@@ -34,12 +51,12 @@ log_warn() {
 
 test_pass() {
     echo -e "${GREEN}[PASS]${NC} $*"
-    ((TESTS_PASSED++))
+    TESTS_PASSED=$((TESTS_PASSED + 1))
 }
 
 test_fail() {
     echo -e "${RED}[FAIL]${NC} $*"
-    ((TESTS_FAILED++))
+    TESTS_FAILED=$((TESTS_FAILED + 1))
 }
 
 # Test 1: Verify containerd is installed
@@ -87,11 +104,15 @@ test_nginx_running() {
 test_nginx_accessible() {
     log_info "Testing: nginx accessibility on port ${NGINX_PORT}"
     
-    if curl -sf "http://localhost:${NGINX_PORT}/files/" > /dev/null 2>&1; then
-        test_pass "nginx is accessible at http://localhost:${NGINX_PORT}/files/"
+    # kubespray-offline's nginx config has no autoindex, so a directory URL
+    # returns 403. Any HTTP response means nginx is up.
+    local code
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${NGINX_PORT}/files/" 2>/dev/null || true)
+    if [ -n "$code" ] && [ "$code" != "000" ]; then
+        test_pass "nginx is accessible on port ${NGINX_PORT} (HTTP $code for /files/)"
         return 0
     else
-        test_fail "nginx is not accessible at http://localhost:${NGINX_PORT}/files/"
+        test_fail "nginx is not accessible at http://localhost:${NGINX_PORT}/"
         return 1
     fi
 }
@@ -100,12 +121,18 @@ test_nginx_accessible() {
 test_nginx_serves_files() {
     log_info "Testing: nginx serves files directory"
     
-    local response=$(curl -s "http://localhost:${NGINX_PORT}/files/" | head -n 20)
-    if echo "$response" | grep -q "Index of /files"; then
-        test_pass "nginx serves files directory with directory listing"
+    # Fetch a real artifact instead of relying on a directory listing.
+    local sample
+    sample=$(cd "${OUTPUTS_DIR}/files" 2>/dev/null && find . -type f ! -name files.list | sort | head -n 1 | sed 's|^\./||') || true
+    if [ -z "$sample" ]; then
+        test_fail "no artifacts found under ${OUTPUTS_DIR}/files"
+        return 1
+    fi
+    if curl -sf -o /dev/null -r 0-0 "http://localhost:${NGINX_PORT}/files/${sample}"; then
+        test_pass "nginx serves files/ (fetched files/${sample})"
         return 0
     else
-        test_fail "nginx does not serve files directory correctly"
+        test_fail "nginx does not serve files/${sample}"
         return 1
     fi
 }
@@ -176,17 +203,18 @@ test_pip_configured() {
 test_python_venv_created() {
     log_info "Testing: Python virtual environment"
     
-    if [ -d ~/.venv/kubespray ]; then
-        if [ -f ~/.venv/kubespray/bin/python ]; then
-            local py_version=$(~/.venv/kubespray/bin/python --version 2>&1)
-            test_pass "Python venv created at ~/.venv/kubespray ($py_version)"
+    if [ -d "${VENV_PATH}" ]; then
+        if [ -f "${VENV_PATH}/bin/python" ]; then
+            local py_version
+            py_version=$("${VENV_PATH}/bin/python" --version 2>&1)
+            test_pass "Python venv created at ${VENV_PATH} ($py_version)"
             return 0
         else
             test_fail "Python venv directory exists but python binary not found"
             return 1
         fi
     else
-        test_fail "Python venv not created at ~/.venv/kubespray"
+        test_fail "Python venv not found at ${VENV_PATH}"
         return 1
     fi
 }
@@ -221,12 +249,17 @@ test_registry_accessible() {
 test_images_in_registry() {
     log_info "Testing: images pushed to registry"
     
-    local catalog=$(curl -s "http://localhost:${REGISTRY_PORT}/v2/_catalog")
-    local repo_count=$(echo "$catalog" | jq -r '.repositories | length' 2>/dev/null || echo "0")
+    # n=1000: the registry paginates the catalog (default 100 entries) and
+    # registry v3 rejects n > 1000 with PAGINATION_NUMBER_INVALID.
+    # python3 instead of jq: jq is not part of the offline bastion toolset.
+    local catalog
+    catalog=$(curl -s "http://localhost:${REGISTRY_PORT}/v2/_catalog?n=1000" || true)
+    local repo_count
+    repo_count=$(echo "$catalog" | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("repositories") or []))' 2>/dev/null || echo "0")
     
     if [ "$repo_count" -gt 0 ]; then
         test_pass "registry contains $repo_count repositories"
-        log_info "Sample repositories: $(echo "$catalog" | jq -r '.repositories[:5] | join(", ")' 2>/dev/null || echo 'N/A')"
+        log_info "Sample repositories: $(echo "$catalog" | python3 -c 'import json,sys; print(", ".join((json.load(sys.stdin).get("repositories") or [])[:5]))' 2>/dev/null || echo 'N/A')"
         return 0
     else
         test_fail "registry catalog is empty or inaccessible"
@@ -252,8 +285,12 @@ test_registry_data_directory() {
 test_base_images_loaded() {
     log_info "Testing: nginx and registry images loaded"
     
-    local nginx_loaded=$(sudo /usr/local/bin/nerdctl images --format '{{.Repository}}:{{.Tag}}' | grep -c "nginx:" || echo "0")
-    local registry_loaded=$(sudo /usr/local/bin/nerdctl images --format '{{.Repository}}:{{.Tag}}' | grep -c "registry:" || echo "0")
+    # grep -c already prints 0 on no match (exit 1); don't append a second "0"
+    local images
+    images=$(sudo /usr/local/bin/nerdctl images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null || true)
+    local nginx_loaded registry_loaded
+    nginx_loaded=$(echo "$images" | grep -c "nginx:" || true)
+    registry_loaded=$(echo "$images" | grep -c "registry:" || true)
     
     if [ "$nginx_loaded" -gt 0 ] && [ "$registry_loaded" -gt 0 ]; then
         test_pass "nginx and registry images are loaded"
@@ -271,22 +308,26 @@ main() {
     echo "=========================================="
     echo ""
     
-    # Run all tests
-    test_containerd_installed
-    test_nerdctl_installed
-    test_nginx_running
-    test_nginx_accessible
-    test_nginx_serves_files
-    test_nginx_serves_debs
-    test_nginx_serves_pypi
-    test_apt_sources_configured
-    test_pip_configured
-    test_python_venv_created
-    test_registry_running
-    test_registry_accessible
-    test_images_in_registry
-    test_registry_data_directory
-    test_base_images_loaded
+    # Run every test; a failing test must not abort the run under set -e
+    local t
+    for t in \
+        test_containerd_installed \
+        test_nerdctl_installed \
+        test_nginx_running \
+        test_nginx_accessible \
+        test_nginx_serves_files \
+        test_nginx_serves_debs \
+        test_nginx_serves_pypi \
+        test_apt_sources_configured \
+        test_pip_configured \
+        test_python_venv_created \
+        test_registry_running \
+        test_registry_accessible \
+        test_images_in_registry \
+        test_registry_data_directory \
+        test_base_images_loaded; do
+        "$t" || true
+    done
     
     # Summary
     echo ""
