@@ -1,0 +1,71 @@
+# Site values for the DFW3 simulated air-gap test environment.
+# Applied to the openCenter-cli cluster config with:
+#   site_config.py --config ~/.config/opencenter/clusters/blueprints/airgap/airgap-dfw3/airgap-dfw3-config.yaml \
+#                  --site examples/airgap-dfw3/site.yaml
+# No secrets in this file: they are read from the credential files on the bastion.
+set:
+  # Hostnames: <service>.airgap-dfw3.dfw3.opencenter.test (served by the bastion site DNS)
+  opencenter.cluster.base_domain: opencenter.test
+  opencenter.cluster.cluster_fqdn: airgap-dfw3.dfw3.opencenter.test
+  opencenter.services.keycloak.hostname: auth.airgap-dfw3.dfw3.opencenter.test
+  opencenter.services.headlamp.hostname: dashboard.airgap-dfw3.dfw3.opencenter.test
+
+  # Service set: the 19 openCenter-cli defaults plus these two (dfw3cli14 parity)
+  opencenter.services.harbor.enabled: true
+  opencenter.services.etcd-backup.enabled: true
+
+  # Object storage (buckets and per-service S3 keys) is provisioned with
+  #   opencenter cluster service storage apply <service> --backend s3 --os-cloud <profile>
+  # on the connected side; see the AIRGAP runbook. Only Harbor's endpoint is set
+  # here: rc08 refuses to load a config with Harbor enabled and no s3_endpoint,
+  # so it must exist before the storage command can run.
+  opencenter.services.harbor.storage_type: s3
+  opencenter.services.harbor.s3_endpoint: https://swift.api.dfw3.rackspacecloud.com
+  opencenter.services.harbor.s3_region: DFW3
+
+  # Service admin passwords: generated once on the bastion (runbook step 0.6),
+  # never written into this file.
+  secrets.keycloak.admin_password: {from_file: /opt/opencenter/secrets/keycloak/admin.pw}
+  secrets.harbor.admin_password: {from_file: /opt/opencenter/secrets/harbor/admin.pw}
+  secrets.harbor.registry_password: {from_file: /opt/opencenter/secrets/harbor/registry.pw}
+  secrets.harbor.database_password: {from_file: /opt/opencenter/secrets/harbor/database.pw}
+
+  # OpenStack CCM / Cinder CSI: dedicated application credential, air-gap network
+  opencenter.infrastructure.cloud.openstack.auth_url: https://keystone.api.dfw3.rackspacecloud.com/v3/
+  opencenter.infrastructure.cloud.openstack.region: DFW3
+  opencenter.infrastructure.cloud.openstack.project_id: REPLACE_OPENSTACK_PROJECT_ID
+  opencenter.infrastructure.cloud.openstack.application_credential_id: {from_json: /opt/opencenter/secrets/openstack/application-credential.json, key: ID}
+  opencenter.infrastructure.cloud.openstack.application_credential_secret: {from_json: /opt/opencenter/secrets/openstack/application-credential.json, key: Secret}
+  opencenter.infrastructure.cloud.openstack.network_id: REPLACE_OPENSTACK_NETWORK_ID
+  opencenter.infrastructure.cloud.openstack.subnet_id: REPLACE_OPENSTACK_SUBNET_ID
+  opencenter.infrastructure.cloud.openstack.networking.network_id: REPLACE_OPENSTACK_NETWORK_ID
+  opencenter.infrastructure.cloud.openstack.networking.subnet_id: REPLACE_OPENSTACK_SUBNET_ID
+  # No router on the air-gap subnet: load balancers stay internal (no floating IPs)
+  opencenter.infrastructure.cloud.openstack.floating_ip_pool: null
+  opencenter.infrastructure.cloud.openstack.networking.floating_ip_pool: null
+  opencenter.infrastructure.cloud.openstack.networking.floating_network_id: null
+
+  # Ubuntu 24.04 image in the project (nodes and bastion). Required by the
+  # validator even though the air-gap nodes are pre-provisioned.
+  opencenter.infrastructure.cloud.openstack.image_id: REPLACE_OPENSTACK_IMAGE_ID
+  opencenter.infrastructure.bastion.image: REPLACE_OPENSTACK_IMAGE_ID
+
+  # Existing VMs on the air-gap subnet: node subnet and the kube-vip API VIP
+  # (port reserved by scripts/deploy/openstack/prepare_preprovisioned_ports.sh).
+  opencenter.infrastructure.networking.subnet_nodes: 10.253.0.0/24
+  opencenter.infrastructure.networking.allocation_pool_start: 10.253.0.20
+  opencenter.infrastructure.networking.allocation_pool_end: 10.253.0.250
+  opencenter.infrastructure.networking.gateway: 10.253.0.1
+  opencenter.infrastructure.networking.vrrp_ip: 10.253.0.5
+  # kube-vip auto-detects its interface from the default route; air-gap nodes
+  # have none, so name it (openCenter-cli: kube_vip_interface).
+  opencenter.infrastructure.networking.vip_interface: enp3s0
+
+  # GitOps: cluster repository on the bastion Git server (Gitea, built-in SSH
+  # on 2222). Repo and deploy key: scripts/deploy/bastion/create-gitops-repo.sh
+  # The cluster cannot reach github.com, so Flux must pull from the bastion.
+  opencenter.gitops.repository.url: ssh://git@10.253.0.10:2222/zarf-git-user/airgap-dfw3-gitops.git
+  opencenter.gitops.repository.branch: main
+  opencenter.gitops.auth.token: null
+  opencenter.gitops.auth.ssh.private_key: /opt/opencenter/secrets/gitea/airgap-dfw3-gitops-deploy
+  opencenter.gitops.auth.ssh.public_key: /opt/opencenter/secrets/gitea/airgap-dfw3-gitops-deploy.pub
