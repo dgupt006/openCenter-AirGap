@@ -15,6 +15,13 @@ from opencenter_build.config import BuildConfig
 from opencenter_build.exceptions import ConfigError
 
 
+def _normalize_repo_url(url: str) -> str:
+    url = url.strip().lower()
+    for prefix in ("ssh://git@", "https://", "http://", "git@"):
+        url = url.removeprefix(prefix)
+    return url.replace(":", "/").removesuffix("/").removesuffix(".git")
+
+
 @dataclass
 class ZarfGenerator:
     """Generates Zarf package manifests from build configuration.
@@ -25,9 +32,16 @@ class ZarfGenerator:
 
     Attributes:
         config: Build configuration with versions and paths
+        install_path: Absolute install directory on the bastion. Zarf does
+            not substitute deploy-time variables (``###ZARF_VAR_*###``) in
+            ``files[].target`` or in action ``cmd``/``dir`` fields, so the
+            path is resolved when the manifest is generated.
     """
 
     config: BuildConfig
+    install_path: str = "/opt/opencenter"
+    #: services lock of a profile build (build/services/services.lock.json)
+    services_lock: Path | None = None
 
     def generate(self, output: Path = Path("zarf.yaml")) -> None:
         """Generate zarf.yaml from configuration.
@@ -108,8 +122,11 @@ class ZarfGenerator:
             },
             {
                 "name": "INSTALL_PATH",
-                "description": "Installation directory on bastion",
-                "default": "/opt/opencenter",
+                "description": (
+                    "Installation directory on bastion (fixed when the package is "
+                    "built; Zarf cannot relocate file targets at deploy time)"
+                ),
+                "default": self.install_path,
                 "prompt": False,
             },
             {
@@ -149,6 +166,7 @@ class ZarfGenerator:
         Returns:
             Bootstrap component definition
         """
+        root = self.install_path
         return {
             "name": "bootstrap-tools",
             "description": "Python environment and deployment scripts",
@@ -156,12 +174,19 @@ class ZarfGenerator:
             "files": [
                 {
                     "source": "assets/python-wheels/",
-                    "target": "###ZARF_VAR_INSTALL_PATH###/python-wheels/",
+                    "target": f"{root}/python-wheels/",
                     "executable": False,
                 },
                 {
                     "source": "assets/target-scripts/",
-                    "target": "###ZARF_VAR_INSTALL_PATH###/target-scripts/",
+                    "target": f"{root}/target-scripts/",
+                    "executable": True,
+                },
+                {
+                    # Bastion-side deployment helpers (deploy_kubespray.sh,
+                    # configure_nodes_offline.sh, node-prep playbook, ...).
+                    "source": "scripts/deploy/",
+                    "target": f"{root}/scripts/",
                     "executable": True,
                 },
             ],
@@ -169,13 +194,17 @@ class ZarfGenerator:
                 "onDeploy": {
                     "after": [
                         {
-                            "cmd": "python3 -m venv ###ZARF_VAR_INSTALL_PATH###/venv",
+                            "cmd": f"python3 -m venv {root}/venv",
                             "description": "Create Python virtual environment",
                         },
                         {
                             "cmd": (
-                                "###ZARF_VAR_INSTALL_PATH###/venv/bin/pip install "
-                                "--no-index --find-links=###ZARF_VAR_INSTALL_PATH###/python-wheels/ "
+                                f"mkdir -p {root}/python-wheels-flat && "
+                                f"find {root}/python-wheels -type f "
+                                "-name '*.whl' -exec ln -sf {} "
+                                f"{root}/python-wheels-flat/ \\; && "
+                                f"{root}/venv/bin/pip install "
+                                f"--no-index --find-links={root}/python-wheels-flat/ "
                                 "ansible jinja2 netaddr"
                             ),
                             "description": "Install Python dependencies",
@@ -200,7 +229,7 @@ class ZarfGenerator:
             "files": [
                 {
                     "source": "assets/terraform-mirror/",
-                    "target": "###ZARF_VAR_INSTALL_PATH###/terraform-mirror/",
+                    "target": f"{self.install_path}/terraform-mirror/",
                     "executable": False,
                 }
             ],
@@ -208,7 +237,7 @@ class ZarfGenerator:
                 "onDeploy": {
                     "after": [
                         {
-                            "cmd": "mkdir -p ###ZARF_VAR_INSTALL_PATH###/terraform-cache",
+                            "cmd": f"mkdir -p {self.install_path}/terraform-cache",
                             "description": "Create Terraform cache directory",
                         },
                         {
@@ -226,19 +255,19 @@ class ZarfGenerator:
         Returns:
             Shell command string to create .terraformrc
         """
-        terraformrc_content = """
-plugin_cache_dir   = "###ZARF_VAR_INSTALL_PATH###/terraform-cache"
+        terraformrc_content = f"""
+plugin_cache_dir   = "{self.install_path}/terraform-cache"
 disable_checkpoint = true
 
-provider_installation {
-  filesystem_mirror {
-    path    = "###ZARF_VAR_INSTALL_PATH###/terraform-mirror"
+provider_installation {{
+  filesystem_mirror {{
+    path    = "{self.install_path}/terraform-mirror"
     include = ["*/*"]
-  }
-  direct {
+  }}
+  direct {{
     exclude = ["*/*"]
-  }
-}
+  }}
+}}
 """
         return f"cat > /root/.terraformrc << 'EOF'\n{terraformrc_content}\nEOF"
 
@@ -284,12 +313,177 @@ provider_installation {
                 # If manifest read fails, return empty component
                 pass
 
+        # Profile builds: gitops-base is whatever the services were rendered
+        # from (the openCenter-cli pin or the profile override), at the exact
+        # commit recorded in the services lock. It replaces any versions.env
+        # entry for the same repository.
+        lock_base = self._services_lock_gitops_base()
+        if lock_base:
+            same = _normalize_repo_url(lock_base["url"])
+            repos_list = [r for r in repos_list if _normalize_repo_url(r.rsplit("@", 1)[0]) != same]
+            repos_list.append(f"{lock_base['url']}@{lock_base['commit']}")
+
         return {
             "name": "git-repositories",
             "description": "Git repositories for Kubespray and GitOps",
             "required": True,
             "repos": repos_list,
         }
+
+    # ------------------------------------------------------------------ profile builds
+
+    def generate_profile_packages(self, out_dir: Path, project_root: Path | None = None) -> dict[str, Path]:
+        """Write the two package definitions of a profile build.
+
+        * ``bastion``: everything the bastion needs without a cluster (offline
+          repositories, Kubespray payload, tools, bastion container images,
+          services lock). Deployed with ``zarf package deploy`` before any
+          cluster exists.
+        * ``services``: openCenter service images, gitops-base and Helm charts.
+          Deployed after the cluster is up and ``zarf init`` has run (it needs
+          Zarf's registry and Git server endpoints).
+
+        Sources are absolute paths so each package can be created from its own
+        directory.
+        """
+        import json
+
+        if self.services_lock is None or not self.services_lock.exists():
+            raise ConfigError("profile packages need build/services/services.lock.json")
+        root = (project_root or Path.cwd()).resolve()
+        lock = json.loads(self.services_lock.read_text())
+        services_dir = self.services_lock.resolve().parent
+        version = self._create_metadata()["version"]
+        paths: dict[str, Path] = {}
+        for name, manifest in (
+            ("bastion", self._bastion_manifest(root, services_dir, lock, version)),
+            ("services", self._services_manifest(services_dir, lock, version)),
+        ):
+            path = out_dir / name / "zarf.yaml"
+            self._write_manifest(manifest, path)
+            paths[name] = path
+        return paths
+
+    def _absolute(self, component: dict[str, Any], root: Path) -> dict[str, Any]:
+        for entry in component.get("files", []):
+            if not Path(entry["source"]).is_absolute():
+                trailing = "/" if entry["source"].endswith("/") else ""
+                entry["source"] = f"{(root / entry['source']).resolve()}{trailing}"
+        return component
+
+    def _bastion_manifest(self, root: Path, services_dir: Path, lock: dict[str, Any], version: str) -> dict[str, Any]:
+        bin_dir = f"{self.install_path}/bin"
+        svc_dir = f"{self.install_path}/services"
+        tools = ["opencenter", "flux", "helm", "kustomize", "sops", "zarf", "tofu"]
+        oc_tools = {
+            "name": "oc-tools",
+            "description": "openCenter CLI, Flux, Helm, kustomize, sops, Zarf and the services lock",
+            "required": True,
+            "files": [
+                {"source": str(services_dir / t), "target": f"{bin_dir}/{t}", "executable": True}
+                for t in tools
+            ] + [
+                {"source": str(services_dir / "services.lock.json"), "target": f"{svc_dir}/services.lock.json"},
+                {"source": str(services_dir / lock["zarf"]["init_package"]),
+                 "target": f"{self.install_path}/zarf/{lock['zarf']['init_package']}"},
+            ],
+        }
+        bastion_images = {
+            "name": "oc-bastion-images",
+            "description": "Container images that run on the bastion (Git server)",
+            "required": True,
+            "files": [
+                {"source": str(services_dir / "bastion-images" / img["file"]),
+                 "target": f"{self.install_path}/bastion-images/{img['file']}"}
+                for img in lock.get("bastion_images", [])
+            ],
+        }
+        # Files only (no cluster needed): charts, the vendored gitops-base ref
+        # and the assets deploy_cluster.sh uses to build Kubernetes like
+        # openCenter-cli. Images and repos are in the services package.
+        base = lock["gitops_base"]
+        files_component = {
+            "name": "oc-cluster-files",
+            "description": "Helm charts, gitops-base airgap ref, Kubespray module, OpenTofu mirror, Calico",
+            "required": True,
+            "files": [
+                {"source": f"{services_dir / 'charts'}/", "target": f"{svc_dir}/charts/"},
+                {"source": f"{services_dir / 'cluster-assets'}/", "target": f"{self.install_path}/cluster-assets/"},
+            ] + ([{"source": str(services_dir / base["airgap_bundle"]),
+                   "target": f"{svc_dir}/{base['airgap_bundle']}"}] if base.get("airgap_bundle") else []),
+        }
+        deploy = self._create_deploy_component()
+        # Re-runnable wrapper around setup-all.sh (busy nerdctl/runc binaries).
+        deploy["actions"]["onDeploy"]["after"] = [
+            {
+                "cmd": f"{self.install_path}/scripts/bastion/setup-bastion.sh",
+                "description": "Setup bastion services (nginx, registry, Python)",
+            },
+            {
+                "cmd": f"{self.install_path}/scripts/bastion/start-gitea.sh",
+                "description": "Start the bastion Git server (Gitea) used by Zarf and Flux",
+            },
+        ]
+        components = [
+            self._absolute(self._create_bootstrap_component(), root),
+            self._absolute(self._create_terraform_component(), root),
+            self._absolute(self._create_kubespray_component(), root),
+            oc_tools,
+            bastion_images,
+            files_component,
+            deploy,
+        ]
+        metadata = {**self._create_metadata(), "name": "opencenter-airgap-bastion",
+                    "description": "openCenter air-gap bastion: offline repositories, Kubespray, tools"}
+        return {"kind": "ZarfPackageConfig", "metadata": metadata,
+                "variables": self._create_variables(), "components": components}
+
+    def _services_manifest(self, services_dir: Path, lock: dict[str, Any], version: str) -> dict[str, Any]:
+        base = lock["gitops_base"]
+        # Pods reference floating images by tag (catalog:latest, ...). The Zarf
+        # agent rewrites such a reference to "<tag>-zarf-<crc>", which Zarf only
+        # pushes for images packaged *by tag*. Package both the tag and the
+        # digest pinned at build time; the lock keeps the pinned digest.
+        images = set(lock["images"]) | set((lock.get("floating_pins") or {}).keys())
+        # The overlay's GitRepository asks for the ref the CLI pins (a tag, or a
+        # branch for branch builds), so the mirror must carry that ref name.
+        if base.get("kind") == "tag":
+            base_ref = base["ref"]
+        elif base.get("kind") == "branch":
+            base_ref = f"refs/heads/{base['ref']}"
+        else:
+            base_ref = base["commit"]
+        components = [
+            {
+                "name": "oc-images",
+                "description": "Container images of the bundled openCenter services",
+                "required": True,
+                "images": sorted(images),
+            },
+            {
+                "name": "oc-gitops-base",
+                "description": f"openCenter gitops-base {base['ref']} ({base['commit'][:12]})",
+                "required": True,
+                "repos": [f"{base['url']}@{base_ref}"],
+            },
+        ]
+        # Images and repos only: the bastion pushes them with
+        # `zarf package mirror-resources` (no cluster, no Zarf agent); charts
+        # and other files ship in the bastion package.
+        metadata = {**self._create_metadata(), "name": "opencenter-airgap-services",
+                    "description": "openCenter platform services: images, gitops-base, charts"}
+        return {"kind": "ZarfPackageConfig", "metadata": metadata, "components": components}
+
+    def _services_lock_gitops_base(self) -> dict[str, str] | None:
+        """gitops-base {url, commit} from the services lock, if this is a profile build."""
+        if self.services_lock is None or not self.services_lock.exists():
+            return None
+        import json
+
+        base = json.loads(self.services_lock.read_text()).get("gitops_base") or {}
+        if base.get("url") and base.get("commit"):
+            return {"url": base["url"], "commit": base["commit"]}
+        return None
 
     def _create_kubespray_component(self) -> dict[str, Any]:
         """Create kubespray-core component.
@@ -301,28 +495,18 @@ provider_installation {
         """
         return {
             "name": "kubespray-core",
-            "description": "Kubespray playbooks, K8s binaries, and package repositories",
+            "description": "Complete kubespray-offline payload in its native layout",
             "required": True,
             "files": [
                 {
-                    "source": "assets/kubespray/",
-                    "target": "###ZARF_VAR_INSTALL_PATH###/kubespray/",
+                    # The upstream setup scripts use relative paths such as
+                    # ./files, ./images, ./debs and ./pypi.  Keep the original
+                    # output tree intact instead of flattening it into unrelated
+                    # Zarf components.
+                    "source": "build/kubespray-offline/outputs/",
+                    "target": f"{self.install_path}/offline/",
                     "executable": False,
-                },
-                {
-                    "source": "assets/k8s-binaries/",
-                    "target": "###ZARF_VAR_INSTALL_PATH###/k8s-binaries/",
-                    "executable": False,
-                },
-                {
-                    "source": "assets/repos/",
-                    "target": "###ZARF_VAR_INSTALL_PATH###/repos/",
-                    "executable": False,
-                },
-                {
-                    "source": "assets/playbook/",
-                    "target": "###ZARF_VAR_INSTALL_PATH###/playbook/",
-                    "executable": False,
+                    "template": False,
                 },
             ],
         }
@@ -336,21 +520,71 @@ provider_installation {
         Returns:
             Images component definition
         """
-        return {
+        image_list = Path("config/all-images.txt")
+        images: list[str] = []
+        if image_list.is_file():
+            images = sorted(
+                {
+                    line.strip()
+                    for line in image_list.read_text().splitlines()
+                    if self._is_packageable_image(line.strip())
+                }
+            )
+
+        component: dict[str, Any] = {
             "name": "k8s-images",
             "description": "Container images for Kubernetes and core services",
             "required": False,
-            "actions": {
-                "onDeploy": {
-                    "before": [
-                        {
-                            "cmd": self._create_image_load_command(),
-                            "description": "Load images if available",
-                        }
-                    ]
-                }
-            },
         }
+        if images:
+            component["images"] = images
+        return component
+
+    @staticmethod
+    def _is_packageable_image(image: str) -> bool:
+        """Reject malformed scanner output before handing it to Zarf."""
+        structurally_valid = bool(
+            image
+            and not image.startswith("#")
+            and "://" not in image
+            and not any(char.isspace() for char in image)
+            and not image.startswith(("/", ":"))
+            and not image.endswith(("/", ":"))
+            and any(char.isalnum() for char in image)
+        )
+        if not structurally_valid:
+            return False
+
+        name = image.split("@", 1)[0]
+        if name.rfind(":") > name.rfind("/"):
+            name = name[: name.rfind(":")]
+        if name != name.lower():
+            return False
+
+        # Unqualified names are ambiguous and are commonly produced from
+        # templated variable names (for example ``kube-ovn:v1``).  Permit only
+        # the small set of Docker Official Images that intentionally use the
+        # shorthand form; release images otherwise need an explicit namespace
+        # or registry.
+        if "/" not in name and name not in {
+            "alpine",
+            "busybox",
+            "nginx",
+            "postgres",
+            "redis",
+            "registry",
+        }:
+            return False
+
+        # Air-gap releases must be reproducible.  Scanner output may contain
+        # untagged examples or floating ``latest`` references alongside the
+        # concrete version that is actually used by the release.
+        if "@" in image:
+            return bool(image.split("@", 1)[1])
+        tag_separator = image.rfind(":")
+        if tag_separator <= image.rfind("/"):
+            return False
+        return image[tag_separator + 1 :].lower() != "latest"
 
     def _create_image_load_command(self) -> str:
         """Create command to load images into registry.
@@ -358,9 +592,10 @@ provider_installation {
         Returns:
             Shell command string to load and push images
         """
-        return """if [ -d "###ZARF_VAR_INSTALL_PATH###/images" ] && [ "$(ls -A ###ZARF_VAR_INSTALL_PATH###/images 2>/dev/null)" ]; then
-  podman ps -q -f name=local-registry | grep . || podman run -d -p ###ZARF_VAR_REGISTRY_PORT###:5000 -v /var/lib/registry:/var/lib/registry --restart=always --name local-registry registry:2.8.3
-  ###ZARF_VAR_INSTALL_PATH###/target-scripts/load-push-all-images.sh
+        root = self.install_path
+        return f"""if [ -d "{root}/images" ] && [ "$(ls -A {root}/images 2>/dev/null)" ]; then
+  podman ps -q -f name=local-registry | grep . || podman run -d -p "${{ZARF_VAR_REGISTRY_PORT:-35000}}":5000 -v /var/lib/registry:/var/lib/registry --restart=always --name local-registry registry:2.8.3
+  {root}/target-scripts/load-push-all-images.sh
 else
   echo "No images directory found, skipping image loading"
 fi"""
@@ -381,9 +616,12 @@ fi"""
                 "onDeploy": {
                     "after": [
                         {
-                            "cmd": "###ZARF_VAR_INSTALL_PATH###/target-scripts/setup-all.sh",
+                            "cmd": (
+                                f"chmod +x {self.install_path}/offline/*.sh && "
+                                "./setup-all.sh"
+                            ),
                             "description": "Setup bastion services (nginx, registry, Python)",
-                            "dir": "###ZARF_VAR_INSTALL_PATH###",
+                            "dir": f"{self.install_path}/offline",
                         }
                     ]
                 }

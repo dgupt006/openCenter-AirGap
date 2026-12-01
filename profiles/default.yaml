@@ -1,0 +1,94 @@
+# Air-gap build profile: decides WHAT goes into the bundle.
+# Read on the connected build VM only. Site values (domain, credentials, IPs)
+# are supplied on the bastion at deploy time, so one bundle serves every site
+# that uses this openCenter-cli release.
+
+# openCenter-cli version. It decides the gitops-base version, the service
+# catalog and the defaults. Accepted forms:
+#   1.0.0-rc08   release tag -> official binaries, checksum-verified
+#   main         branch      -> built from source (needs Go) at the branch's
+#                               current commit; the commit is recorded
+#   <40-hex sha> commit      -> built from source at that commit
+# Branch/commit builds are flagged "not release-grade" in the lock.
+opencenter_cli: 1.0.0-rc08
+
+# Optional: override the gitops-base version the CLI pins (tag, branch or
+# full commit SHA; url defaults to the CLI's base repo). Example:
+# gitops_base:
+#   ref: main
+provider: openstack
+region: DFW3
+arch: amd64
+
+# "all" = every service this CLI release can enable. Sites choose which ones to
+# turn on at deploy time; the bastion rejects services that are not bundled.
+services: all
+exclude: []
+
+# OLM operators: pinned version, applied with Manual approval in the air gap.
+olm_pins:
+  keycloak-operator: 26.8.2
+
+# Images that only appear at runtime and cannot be derived from manifests.
+extra_images:
+  # Envoy Gateway's built-in proxy default for gateway-helm v1.9.2 (see object_patches).
+  - docker.io/envoyproxy/envoy:distroless-v1.39.1
+  # Calico, installed by deploy_cluster.sh like openCenter-cli (calico_version):
+  # tigera-operator v1.40.13 (chart default) and the Calico v3.31.6 components it
+  # deploys (tigera/operator pkg/components/calico.go).
+  - quay.io/tigera/operator:v1.40.13
+  - quay.io/calico/node:v3.31.6
+  - quay.io/calico/cni:v3.31.6
+  - quay.io/calico/kube-controllers:v3.31.6
+  - quay.io/calico/typha:v3.31.6
+  - quay.io/calico/apiserver:v3.31.6
+  - quay.io/calico/csi:v3.31.6
+  - quay.io/calico/node-driver-registrar:v3.31.6
+  - quay.io/calico/pod2daemon-flexvol:v3.31.6
+  - quay.io/calico/key-cert-provisioner:v3.31.6
+  - quay.io/calico/goldmane:v3.31.6
+  - quay.io/calico/whisker:v3.31.6
+  - quay.io/calico/whisker-backend:v3.31.6
+# Patches the bastion adds to rendered objects (owner Kustomization found at build).
+object_patches:
+  # Envoy Gateway's built-in proxy image is tag + multi-arch digest; the mirror
+  # stores the single-platform image, so the GatewayClass EnvoyProxy (proxies
+  # run as a DaemonSet) names the bundled tag explicitly.
+  - kind: EnvoyProxy
+    name: custom-proxy-config
+    patch:
+      apiVersion: gateway.envoyproxy.io/v1alpha1
+      spec:
+        provider:
+          kubernetes:
+            envoyDaemonSet:
+              container:
+                image: docker.io/envoyproxy/envoy:distroless-v1.39.1
+
+# Flux CLI used for bootstrap; it defines the controller images.
+flux_version: 2.9.3
+# Tools used to render on the build VM and bundled for the bastion
+# (downloaded from upstream releases and checksum-verified).
+# Helm 4: openCenter-cli's deploy requires it (Calico install uses --force-conflicts).
+helm_version: 4.3.2
+kustomize_version: 5.8.1
+sops_version: 3.13.3
+kube_version: 1.35.4
+
+# Zarf CLI + init package shipped in the bundle (same version). zarf init runs
+# with the bastion's registry and Git server as external endpoints, so only
+# the Zarf agent runs in the cluster (no in-cluster registry or storage).
+zarf_version: 1.0.1
+
+# Containers that run on the bastion itself, shipped as image tarballs.
+bastion_images:
+  gitea: docker.io/gitea/gitea:1.27.3-rootless
+
+# Build fails if an image a reference cluster runs is not bundled.
+reference_images: reference/dfw3cli14-service-images.txt
+allow_missing:
+  # Realm-import Job that ran before dfw3cli14's OLM auto-upgrade; with the
+  # keycloak-operator pin the Job uses 26.8.2.
+  - quay.io/keycloak/keycloak:26.8.0
+
+pin_floating: true

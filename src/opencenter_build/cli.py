@@ -5,7 +5,9 @@ a modern, user-friendly command-line experience.
 """
 
 import json
+import hashlib
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -41,9 +43,34 @@ def _is_valid_image_ref(image: str) -> bool:
     if not image or not isinstance(image, str):
         return False
 
-    # Skip empty or just slash
-    if image in ("", "/", "/:"):
+    # Reject scanner artifacts and incomplete references before Zarf sees them.
+    if image in ("", "/", "/:") or "://" in image:
         return False
+
+    if any(char.isspace() for char in image):
+        return False
+
+    if image.startswith(("/", ":")) or image.endswith(("/", ":")):
+        return False
+
+    # OCI repository names (everything before a tag or digest) are lowercase.
+    name = image.split("@", 1)[0]
+    if name.rfind(":") > name.rfind("/"):
+        name = name[: name.rfind(":")]
+    if name != name.lower():
+        return False
+
+    # Require a concrete version tag or digest. Floating/unversioned scanner
+    # discoveries cannot produce an auditable, reproducible air-gap bundle.
+    if "@" in image:
+        if not image.split("@", 1)[1]:
+            return False
+    else:
+        tag_separator = image.rfind(":")
+        if tag_separator <= image.rfind("/"):
+            return False
+        if image[tag_separator + 1 :].lower() == "latest":
+            return False
 
     # Skip template variables
     if "{{" in image or "}}" in image:
@@ -54,7 +81,6 @@ def _is_valid_image_ref(image: str) -> bool:
         return False
 
     # Basic format check: should have registry/repo:tag or repo:tag
-    # At minimum, should have a name component
     parts = image.split("/")
     if all(not p or p == ":" for p in parts):
         return False
@@ -742,6 +768,15 @@ def build(
     ),
     state_file: Path = typer.Option(Path("build/state.json"), "--state", help="State file path"),
     verbose: bool = typer.Option(False, "--verbose", help="Enable verbose output"),
+    profile_file: Path = typer.Option(
+        Path("profiles/default.yaml"),
+        "--profile",
+        help="Build profile (openCenter-cli release, services, pins). Service images and charts "
+        "are resolved by rendering the services offline instead of text-scanning gitops-base.",
+    ),
+    no_profile: bool = typer.Option(
+        False, "--no-profile", help="Legacy mode: text-scan gitops-base instead of rendering services"
+    ),
 ) -> None:
     """Build air-gap package with all artifacts.
 
@@ -814,6 +849,21 @@ def build(
             write_manifest(final_manifest, manifest_path)
             console.print(f"[green]✓[/green] Generated components.yaml")
 
+        # Build profile: decides which openCenter services (and versions) are bundled.
+        from opencenter_build.profile import BuildProfile
+
+        profile: BuildProfile | None = None
+        if not no_profile:
+            if not profile_file.exists():
+                console.print(f"[bold red]Error:[/bold red] Build profile not found: {profile_file}")
+                console.print("Pass --profile PATH, or --no-profile for the legacy gitops-base scan")
+                raise typer.Exit(code=1)
+            profile = BuildProfile.load(profile_file)
+            console.print(
+                f"[green]✓[/green] Profile {profile_file}: openCenter-cli {profile.opencenter_cli}, "
+                f"services={profile.services if profile.services == 'all' else len(profile.services)}"
+            )
+
         # Initialize state manager
         state_mgr = StateManager(state_file)
 
@@ -838,6 +888,12 @@ def build(
 
             versions = parse_versions_env(config_file)
             repos_to_clone = extract_repos_from_versions(versions)
+            if profile is not None:
+                # gitops-base is cloned fresh at the tag the openCenter-cli release
+                # pins (collect_helm_charts); a checkout at versions.env's ref
+                # would be a different (often mutable) revision.
+                gitops_repo = versions.get("OPENCENTER_GITOPS_BASE_REPO", "")
+                repos_to_clone = [r for r in repos_to_clone if r.url != gitops_repo]
 
             # Clone repositories
             repo_paths = []
@@ -852,6 +908,16 @@ def build(
             if not repo_paths:
                 console.print(f"  [yellow]⚠[/yellow] No repositories available for scanning")
                 return {"images": "config/all-images.txt", "count": "0"}
+
+            if profile is not None:
+                # Service images come from rendering (collect_helm_charts);
+                # Kubernetes images are shipped by kubespray-offline. A regex
+                # scan would only add unused or wrong-version references.
+                output_file = Path("config/all-images.txt")
+                output_file.parent.mkdir(parents=True, exist_ok=True)
+                output_file.write_text("")
+                console.print(f"  [green]✓[/green] Cloned {len(repo_paths)} repositories (profile mode: no text scan)")
+                return {"images": str(output_file), "count": "0", "mode": "profile"}
 
             # Scan repositories
             scanner = RepositoryScanner(repos=repo_paths)
@@ -873,6 +939,8 @@ def build(
 
         def collect_helm_charts() -> dict[str, str]:
             """Collect Helm charts from GitOps manifests."""
+            if profile is not None:
+                return render_services()
             console.print("  [cyan]Collecting Helm charts...[/cyan]")
 
             # Use cloned repositories from build/
@@ -945,6 +1013,43 @@ def build(
                 "images": str(len(helm_images)),
             }
 
+        def render_services() -> dict[str, str]:
+            """Render the profile's openCenter services offline (profile mode)."""
+            from opencenter_build.service_bundle import (
+                ServiceBundleError,
+                build_services_lock,
+                write_image_list,
+            )
+
+            assert profile is not None
+            console.print(
+                f"  [cyan]Rendering openCenter services (openCenter-cli {profile.opencenter_cli})...[/cyan]"
+            )
+            try:
+                lock = build_services_lock(profile, Path("build/services"))
+            except ServiceBundleError as exc:
+                console.print(f"  [red]✗[/red] {exc}")
+                return {"status": "failed", "error": str(exc)}
+            count = write_image_list(lock, Path("config/all-images.txt"))
+            for warning in lock.get("warnings", []):
+                console.print(f"  [yellow]⚠[/yellow] {warning}")
+            console.print(
+                f"  [green]✓[/green] {len(lock['services'])} services, {len(lock['charts'])} charts, "
+                f"{count} images (openCenter-cli {lock['opencenter_cli']['kind']} "
+                f"{lock['opencenter_cli']['ref']}, gitops-base {lock['gitops_base']['kind']} "
+                f"{lock['gitops_base']['ref']} @ {lock['gitops_base']['commit'][:7]})"
+            )
+            if not lock.get("release_grade"):
+                console.print("  [yellow]⚠[/yellow] Bundle is NOT release-grade (branch/commit build)")
+            return {
+                "status": "completed",
+                "mode": "profile",
+                "lock": "build/services/services.lock.json",
+                "services": str(len(lock["services"])),
+                "charts": str(len(lock["charts"])),
+                "images": str(count),
+            }
+
         def generate_kubespray_lists() -> dict[str, str]:
             """Generate Kubespray asset lists (images and files)."""
             console.print("  [cyan]Generating Kubespray asset lists...[/cyan]")
@@ -1014,13 +1119,16 @@ def build(
 
                 console.print(f"  [green]✓[/green] Found {len(kubespray_files)} Kubespray files")
 
-                # Merge kubespray images with existing all-images.txt
+                # Merge kubespray images with existing all-images.txt. In profile
+                # mode they are not merged: kubespray-offline already packages and
+                # serves them from the bastion registry, and all-images.txt holds
+                # the openCenter service images only.
                 all_images_file = Path("config/all-images.txt")
                 existing_images = set()
                 if all_images_file.exists():
-                    existing_images = set(all_images_file.read_text().splitlines())
+                    existing_images = {i for i in all_images_file.read_text().splitlines() if i}
 
-                all_images = existing_images | kubespray_images
+                all_images = existing_images if profile is not None else existing_images | kubespray_images
                 all_images_file.write_text("\n".join(sorted(all_images)) + "\n")
 
                 console.print(
@@ -1160,8 +1268,11 @@ def build(
             # from their own location.
             import shutil
             source_scripts = Path(__file__).resolve().parents[2] / "scripts"
-            workspace_scripts = Path("scripts")
-            if source_scripts.exists():
+            workspace_scripts = Path("scripts").resolve()
+            # A source-tree build already has the scripts in the workspace.
+            # copytree() raises SameFileError for every entry when source and
+            # destination resolve to the same directory.
+            if source_scripts.exists() and source_scripts.resolve() != workspace_scripts:
                 shutil.copytree(source_scripts, workspace_scripts, dirs_exist_ok=True)
             script = (workspace_scripts / "build/collect_kubespray_offline.sh").resolve()
             organizer = (workspace_scripts / "build/organize_assets_for_zarf.sh").resolve()
@@ -1183,6 +1294,28 @@ def build(
                 scripts = Path("assets/target-scripts")
                 if not wheels.is_dir() or not any(wheels.iterdir()) or not scripts.is_dir() or not any(scripts.iterdir()):
                     return {"assets": "", "status": "failed", "reason": "offline_assets_incomplete"}
+                # setup-all.sh and its helpers must be deployed beside the
+                # original output directories.  Catch layout/download defects
+                # before the expensive Zarf package creation step.
+                outputs = Path("build/kubespray-offline/outputs")
+                required_paths = (
+                    outputs / "setup-all.sh",
+                    outputs / "setup-container.sh",
+                    outputs / "files",
+                    outputs / "images",
+                    outputs / "debs",
+                    outputs / "pypi",
+                )
+                missing = [str(path) for path in required_paths if not path.exists()]
+                image_archives = list((outputs / "images").glob("*.tar.gz"))
+                if missing or not image_archives:
+                    reason = "missing: " + ", ".join(missing) if missing else "no image archives"
+                    return {
+                        "assets": "",
+                        "status": "failed",
+                        "reason": "offline_payload_layout_incomplete",
+                        "error": reason,
+                    }
                 count = sum(1 for path in Path("assets").rglob("*") if path.is_file())
                 console.print(f"  [green]✓[/green] Collected {count} offline asset files")
                 return {"assets": "assets", "status": "completed", "count": str(count)}
@@ -1197,14 +1330,62 @@ def build(
             from opencenter_build.zarf_generator import ZarfGenerator
 
             zarf_config = BuildConfig.from_env_file(Path("config/versions.env"))
-            generator = ZarfGenerator(zarf_config)
+            generator = ZarfGenerator(
+                zarf_config,
+                services_lock=Path("build/services/services.lock.json") if profile is not None else None,
+            )
+            if profile is not None:
+                paths = generator.generate_profile_packages(Path("build/zarf"))
+                for name, path in paths.items():
+                    console.print(f"  [green]✓[/green] Generated {name} package definition: {path}")
+                return {name: str(path) for name, path in paths.items()} | {"status": "generated"}
             output_path = Path("zarf.yaml")
             generator.generate(output_path)
             console.print(f"  [green]✓[/green] Generated {output_path}")
             return {"output": str(output_path), "status": "generated"}
 
+        def create_profile_packages() -> dict[str, str]:
+            """Create the bastion and services packages and assemble the bundle directory."""
+            import shutil
+            import subprocess
+
+            services_dir = Path("build/services")
+            lock = json.loads((services_dir / "services.lock.json").read_text())
+            zarf_bin = services_dir / "tools" / "bin" / "zarf"  # pinned, checksum-verified
+            dist_dir = Path("dist")
+            dist_dir.mkdir(parents=True, exist_ok=True)
+            for stale in dist_dir.glob("zarf-*.tar.zst"):
+                stale.unlink()
+            tmp_dir = Path(os.environ.get("TMPDIR") or "build/tmp").resolve()
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            created: dict[str, str] = {}
+            for name in ("bastion", "services"):
+                package_dir = Path("build/zarf") / name
+                console.print(f"  [cyan]Creating {name} package...[/cyan]")
+                result = subprocess.run(
+                    [str(zarf_bin), "package", "create", str(package_dir), "--confirm", "--skip-sbom",
+                     "--tmpdir", str(tmp_dir), "-o", str(dist_dir)],
+                    capture_output=True, text=True, timeout=7200,
+                )
+                if result.returncode != 0:
+                    console.print(f"  [red]✗[/red] {name} package creation failed")
+                    console.print(f"  [red]{(result.stderr or result.stdout)[-2000:]}[/red]")
+                    return {"package": "", "status": "failed", "error": (result.stderr or result.stdout)[-2000:]}
+                found = sorted(dist_dir.glob(f"zarf-package-opencenter-airgap-{name}-*.tar.zst"))
+                if not found:
+                    return {"package": "", "status": "failed", "error": f"{name} package not produced"}
+                created[name] = str(found[-1])
+                console.print(f"  [green]✓[/green] {found[-1].name} ({found[-1].stat().st_size / 1e9:.2f} GB)")
+            shutil.copy2(services_dir / "zarf", dist_dir / "zarf")
+            (dist_dir / "zarf").chmod(0o755)
+            shutil.copy2(services_dir / lock["zarf"]["init_package"], dist_dir / lock["zarf"]["init_package"])
+            console.print(f"  [green]✓[/green] Added zarf {lock['zarf']['version']} and {lock['zarf']['init_package']}")
+            return {"status": "created", **created}
+
         def create_zarf_package() -> dict[str, str]:
             """Create Zarf package."""
+            if profile is not None:
+                return create_profile_packages()
             console.print("  [cyan]Creating Zarf package...[/cyan]")
 
             # Populate zarf.yaml with images from config/all-images.txt
@@ -1223,6 +1404,14 @@ def build(
                         if _is_valid_image_ref(line):
                             images.append(line)
 
+                if not images:
+                    message = (
+                        f"No valid container images were found in {all_images_file}; "
+                        "refusing to create an incomplete air-gap package"
+                    )
+                    console.print(f"  [red]✗[/red] {message}")
+                    return {"package": "", "status": "failed", "error": message}
+
                 # Generate images block
                 images_yaml = "  images:\n"
                 for image in sorted(images):
@@ -1235,7 +1424,12 @@ def build(
 
                 console.print(f"  [green]✓[/green] Populated {len(images)} images in zarf.yaml")
             else:
-                console.print(f"  [yellow]⚠[/yellow] No images file found at {all_images_file}")
+                message = (
+                    f"Required image list not found at {all_images_file}; "
+                    "refusing to create an incomplete air-gap package"
+                )
+                console.print(f"  [red]✗[/red] {message}")
+                return {"package": "", "status": "failed", "error": message}
 
             # Check if zarf CLI is available
             import shutil
@@ -1261,7 +1455,19 @@ def build(
                 import subprocess
 
                 result = subprocess.run(
-                    ["zarf", "package", "create", "--confirm", "-o", str(dist_dir)],
+                    # SBOM generation expands every image layer into Zarf's
+                    # cache and can exhaust the small root disk on the
+                    # dedicated air-gap builder.  The bundle remains
+                    # auditable through its manifest and SHA-256 checksum.
+                    [
+                        "zarf",
+                        "package",
+                        "create",
+                        "--confirm",
+                        "--skip-sbom",
+                        "-o",
+                        str(dist_dir),
+                    ],
                     capture_output=True,
                     text=True,
                     timeout=3600,  # 1 hour timeout for large packages
@@ -1309,7 +1515,59 @@ def build(
             manifest_path = dist_dir / "artifact-manifest.json"
 
             # Write manifest to JSON file
-            manifest_path.write_text(json.dumps(manifest_obj.to_dict(), indent=2))
+            manifest_data = manifest_obj.to_dict()
+
+            # Record the exact builder release and source revision in every
+            # bundle manifest.  This makes a package labeled only "main"
+            # auditable and reproducible after it leaves the builder VM.
+            release_version = "unknown"
+            pyproject = Path("pyproject.toml")
+            if pyproject.exists():
+                match = re.search(r'^version\s*=\s*["\']([^"\']+)', pyproject.read_text(), re.MULTILINE)
+                if match:
+                    release_version = match.group(1)
+            try:
+                source_revision = subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
+                ).strip()
+            except (OSError, subprocess.CalledProcessError):
+                source_revision = "unknown"
+            manifest_data["release"] = {
+                "opencenter_airgap_version": release_version,
+                "source_revision": source_revision,
+            }
+
+            if profile is not None:
+                from opencenter_build.service_bundle import write_bundle_index
+
+                manifest_path.write_text(json.dumps(manifest_data, indent=2) + "\n")
+                lock = json.loads(Path("build/services/services.lock.json").read_text())
+                index = write_bundle_index(dist_dir, lock, manifest_data["release"])
+                for entry in index["files"]:
+                    console.print(f"  [green]✓[/green] {entry['file']}  {entry['size_bytes'] / 1e9:.2f} GB  "
+                                  f"{entry['sha256'][:12]}")
+                console.print(f"  [green]✓[/green] Bundle index: {dist_dir / 'bundle.json'}, checksums: "
+                              f"{dist_dir / 'SHA256SUMS'}")
+                return {"manifest": str(manifest_path), "bundle": str(dist_dir / "bundle.json"),
+                        "files": str(len(index["files"]))}
+
+            packages = sorted(dist_dir.glob("zarf-package-*.tar.zst"))
+            if packages:
+                package = packages[-1]
+                digest = hashlib.sha256()
+                with package.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                checksum_path = dist_dir / "package.sha256"
+                checksum_path.write_text(f"{digest.hexdigest()}  {package.name}\n")
+                manifest_data["package"] = {
+                    "filename": package.name,
+                    "size_bytes": package.stat().st_size,
+                    "sha256": digest.hexdigest(),
+                    "checksum_file": checksum_path.name,
+                }
+
+            manifest_path.write_text(json.dumps(manifest_data, indent=2) + "\n")
 
             artifact_count = manifest_obj.total_artifacts
             console.print(f"  [green]✓[/green] Generated manifest with {artifact_count} artifacts")
