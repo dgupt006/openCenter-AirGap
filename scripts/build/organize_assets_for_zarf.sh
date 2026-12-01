@@ -111,11 +111,17 @@ organize_assets() {
     # 5. Extract Kubespray tarball
     log "Step 5/7: Extracting Kubespray tarball..."
     kubespray_tarball="${KUBESPRAY_OFFLINE_DIR}/files/kubespray-master.tar.gz"
-    if [ -f "${kubespray_tarball}" ]; then
+    if [ ! -f "${kubespray_tarball}" ]; then
+        kubespray_tarball=$(find "${KUBESPRAY_OFFLINE_DIR}/files" -maxdepth 1 -type f -iname 'kubespray*.tar.gz' -print -quit 2>/dev/null || true)
+    fi
+    if [ ! -f "${kubespray_tarball}" ]; then
+        kubespray_tarball=$(find "${ZARF_ASSETS_DIR}/k8s-binaries" -maxdepth 2 -type f -iname 'kubespray*.tar.gz' -print -quit 2>/dev/null || true)
+    fi
+    if [ -n "${kubespray_tarball}" ] && [ -f "${kubespray_tarball}" ]; then
         tar xzf "${kubespray_tarball}" -C "${ZARF_ASSETS_DIR}/kubespray/"
-        log "  Extracted kubespray-master.tar.gz to assets/kubespray/"
+        log "  Extracted $(basename "${kubespray_tarball}") to assets/kubespray/"
     else
-        error "Kubespray tarball not found: ${kubespray_tarball}"
+        error "Kubespray tarball not found in offline outputs or k8s-binaries"
         exit 1
     fi
 

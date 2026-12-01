@@ -102,6 +102,7 @@ class BuildOrchestrator:
             "scan_repositories",
             "collect_helm_charts",
             "generate_kubespray_lists",
+            "collect_kubespray_offline",
             "mirror_terraform_providers",
             "organize_assets",
             "generate_zarf_yaml",
@@ -173,6 +174,20 @@ class BuildOrchestrator:
                 # Execute step
                 try:
                     artifacts = self._execute_step(step_name, step)
+
+                    # Optional steps may legitimately return ``skipped``, but
+                    # an unsuccessful required step must never be recorded as
+                    # completed. This is especially important for package
+                    # creation: success requires a real package artifact.
+                    artifact_status = artifacts.get("status")
+                    if artifact_status in {"failed", "error", "timeout", "unknown"}:
+                        reason = (
+                            artifacts.get("error")
+                            or artifacts.get("reason")
+                            or f"handler returned status={artifact_status}"
+                        )
+                        raise BuildError(f"Step returned unsuccessful status: {reason}")
+
                     completed_steps += 1
 
                     # Update step as completed

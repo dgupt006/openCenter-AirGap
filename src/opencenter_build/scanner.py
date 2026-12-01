@@ -63,9 +63,37 @@ SCANNABLE_EXTENSIONS = {
     ".tf",
     ".hcl",
     ".toml",
-    ".md",
-    ".txt",
 }
+
+# These trees contain examples, CI fixtures, documentation snippets, and cached
+# source copies.  Treating their `image:` examples as release dependencies makes
+# the generated air-gap inventory both non-reproducible and, frequently,
+# impossible to pull.
+EXCLUDED_PATH_PARTS = {
+    ".git",
+    ".github",
+    ".gitlab-ci",
+    "docs",
+    "doc",
+    "examples",
+    "example",
+    "tests",
+    "test",
+    "cache",
+}
+
+
+def _is_scannable_file(file_path: Path, repo_path: Path) -> bool:
+    """Return whether a file can contribute deployable image references."""
+    if file_path.suffix.lower() not in SCANNABLE_EXTENSIONS:
+        return False
+
+    try:
+        relative_parts = file_path.relative_to(repo_path).parts[:-1]
+    except ValueError:
+        relative_parts = file_path.parts[:-1]
+
+    return not any(part.lower() in EXCLUDED_PATH_PARTS for part in relative_parts)
 
 # Memory-mapped I/O threshold (1MB)
 MMAP_THRESHOLD = 1024 * 1024
@@ -236,8 +264,8 @@ def _scan_repo_worker(repo_path: Path, patterns: tuple[str, ...]) -> tuple[str, 
         if not file_path.is_file():
             continue
 
-        # Only scan files with relevant extensions
-        if file_path.suffix.lower() not in SCANNABLE_EXTENSIONS:
+        # Only scan deployable configuration, not docs/examples/test fixtures.
+        if not _is_scannable_file(file_path, repo_path):
             continue
 
         file_images = _scan_file(file_path, patterns)

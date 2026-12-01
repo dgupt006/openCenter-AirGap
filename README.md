@@ -90,14 +90,22 @@ opencenter-airgap build --force-regenerate
 
 Output: `config/components.yaml` (auto-generated), `zarf.yaml`, `dist/artifact-manifest.json`
 
+The manifest records the AirGap builder version, source revision, package size,
+and SHA-256 digest. The build also writes `dist/package.sha256`.
+
 ### Transfer (Zone B - Airlock)
 
 ```bash
 # Copy package to removable media
 cp dist/zarf-package-*.tar.zst /media/usb/
 
-# Verify checksum
-sha256sum dist/zarf-package-*.tar.zst > package.sha256
+# Verify checksum and audit the package
+sha256sum -c dist/package.sha256
+opencenter-airgap verify dist/zarf-package-*.tar.zst \\
+  --manifest dist/artifact-manifest.json
+
+# List the Zarf package contents
+zarf package inspect dist/zarf-package-*.tar.zst
 ```
 
 ### Deploy (Zone C - Disconnected)
