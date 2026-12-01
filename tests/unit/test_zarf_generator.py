@@ -58,6 +58,41 @@ def test_generator_initialization(sample_config):
     assert generator.config == sample_config
 
 
+def test_images_component_includes_collected_images(sample_config, tmp_path, monkeypatch):
+    """Collected image references are embedded in the generated package."""
+    monkeypatch.chdir(tmp_path)
+    image_list = tmp_path / "config" / "all-images.txt"
+    image_list.parent.mkdir()
+    image_list.write_text(
+        "# discovered images\n"
+        "registry.k8s.io/pause:3.10\n"
+        "quay.io/example/app:v1\n"
+        "/:\n"
+        "https://github.com/example/repository\n"
+        "quay.io/example/missing-tag:\n"
+        "docker.io/myUserName/driverImage:v1\n"
+        "docker.io/example/floating:latest\n"
+        "docker.io/example/untagged\n"
+        "kube-ovn:v1.16.6\n"
+        "registry:2.8.3\n"
+    )
+
+    output_path = tmp_path / "zarf.yaml"
+    ZarfGenerator(sample_config).generate(output_path)
+
+    manifest = yaml.safe_load(output_path.read_text())
+    images_component = next(
+        component
+        for component in manifest["components"]
+        if component["name"] == "k8s-images"
+    )
+    assert images_component["images"] == [
+        "quay.io/example/app:v1",
+        "registry.k8s.io/pause:3.10",
+        "registry:2.8.3",
+    ]
+
+
 def test_generate_creates_file(generator):
     """Test that generate() creates zarf.yaml file."""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -88,8 +123,7 @@ def test_images_component_structure(generator):
     Verifies that the images component:
     - Has correct name and description
     - Is marked as optional (required=False)
-    - Contains actions for image loading
-    - Has onDeploy before actions
+        - Lets Zarf load images into its managed registry
     """
     with tempfile.TemporaryDirectory() as tmpdir:
         output_path = Path(tmpdir) / "zarf.yaml"
@@ -107,15 +141,8 @@ def test_images_component_structure(generator):
         )
         assert images_component["required"] is False
 
-        # Verify actions structure
-        assert "actions" in images_component
-        assert "onDeploy" in images_component["actions"]
-        assert "before" in images_component["actions"]["onDeploy"]
-
-        before_actions = images_component["actions"]["onDeploy"]["before"]
-        assert len(before_actions) > 0
-        assert "cmd" in before_actions[0]
-        assert "description" in before_actions[0]
+        # Native Zarf image handling must not invoke the legacy tar loader.
+        assert "actions" not in images_component
 
 
 def test_charts_component_structure(generator):
@@ -149,8 +176,7 @@ def test_repos_component_structure(generator):
 
     **Validates: Requirement 5.4**
 
-    Note: Current implementation includes repos in kubespray-core component.
-    This test verifies the kubespray-core component includes repo paths.
+        The native kubespray-offline output tree includes its package repos.
     """
     with tempfile.TemporaryDirectory() as tmpdir:
         output_path = Path(tmpdir) / "zarf.yaml"
@@ -164,10 +190,10 @@ def test_repos_component_structure(generator):
         assert kubespray_component is not None
         assert "files" in kubespray_component
 
-        # Verify repos path is included
+        # Verify the complete upstream output layout is included.
         files = kubespray_component["files"]
-        repo_files = [f for f in files if "repos" in f["source"]]
-        assert len(repo_files) > 0
+        assert files[0]["source"] == "build/kubespray-offline/outputs/"
+        assert files[0]["target"].endswith("/offline/")
 
 
 def test_files_component_structure(generator):
@@ -177,7 +203,7 @@ def test_files_component_structure(generator):
 
     Verifies that binary files and packages are included in components:
     - Bootstrap component has Python wheels
-    - Kubespray component has K8s binaries
+        - Kubespray component has the complete native offline payload
     """
     with tempfile.TemporaryDirectory() as tmpdir:
         output_path = Path(tmpdir) / "zarf.yaml"
@@ -195,14 +221,13 @@ def test_files_component_structure(generator):
         wheel_files = [f for f in bootstrap_files if "python-wheels" in f["source"]]
         assert len(wheel_files) > 0
 
-        # Check kubespray component for K8s binaries
+        # Check kubespray component for the native offline payload
         kubespray_component = next((c for c in components if c["name"] == "kubespray-core"), None)
         assert kubespray_component is not None
         assert "files" in kubespray_component
 
         kubespray_files = kubespray_component["files"]
-        binary_files = [f for f in kubespray_files if "k8s-binaries" in f["source"]]
-        assert len(binary_files) > 0
+        assert kubespray_files[0]["source"] == "build/kubespray-offline/outputs/"
 
 
 def test_actions_component_structure(generator):
@@ -293,6 +318,166 @@ def test_terraform_component_optional(generator):
         assert terraform_component["required"] is False
 
 
+def test_directory_file_entries_are_not_templated(generator):
+    """Binary/package directories must be copied byte-for-byte by Zarf."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        output_path = Path(tmpdir) / "zarf.yaml"
+        generator.generate(output_path)
+        manifest = yaml.safe_load(output_path.read_text())
+
+        for component in manifest["components"]:
+            for entry in component.get("files", []):
+                assert not entry.get("template", False), entry
+
+
+def test_kubespray_payload_preserves_upstream_layout(generator):
+    """Offline setup scripts and their relative assets stay together."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        output_path = Path(tmpdir) / "zarf.yaml"
+        generator.generate(output_path)
+        manifest = yaml.safe_load(output_path.read_text())
+
+        component = next(c for c in manifest["components"] if c["name"] == "kubespray-core")
+        assert component["files"] == [
+            {
+                "source": "build/kubespray-offline/outputs/",
+                "target": "/opt/opencenter/offline/",
+                "executable": False,
+                "template": False,
+            }
+        ]
+
+        deploy = next(c for c in manifest["components"] if c["name"] == "deploy-cluster")
+        action = deploy["actions"]["onDeploy"]["after"][0]
+        assert action["dir"] == "/opt/opencenter/offline"
+        assert "./setup-all.sh" in action["cmd"]
+
+
+def test_no_unresolved_deploy_variables_in_paths_or_actions(generator):
+    """Zarf does not template ###ZARF_VAR_*### in file targets or action cmd/dir.
+
+    A literal placeholder there produced paths such as
+    ``~/###ZARF_VAR_INSTALL_PATH###/python-wheels`` and broke
+    ``python3 -m venv ###ZARF_VAR_INSTALL_PATH###/venv`` ('#' starts a comment).
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        output_path = Path(tmpdir) / "zarf.yaml"
+        generator.generate(output_path)
+        manifest = yaml.safe_load(output_path.read_text())
+
+        for component in manifest["components"]:
+            for entry in component.get("files", []):
+                assert "###" not in entry["target"], entry
+                assert entry["target"].startswith("/"), entry
+            for phase in component.get("actions", {}).values():
+                for actions in phase.values():
+                    for action in actions:
+                        assert "###" not in action["cmd"], action
+                        assert "###" not in action.get("dir", ""), action
+
+        install_var = next(v for v in manifest["variables"] if v["name"] == "INSTALL_PATH")
+        assert install_var["default"] == "/opt/opencenter"
+
+
+def test_profile_build_pins_gitops_base_to_lock_commit(sample_config, tmp_path, monkeypatch):
+    """A profile build packages gitops-base at the rendered commit, never a branch name."""
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/components.yaml").write_text(yaml.safe_dump({"repositories": [
+        {"name": "openCenter-gitops-base", "url": "https://github.com/opencenter-cloud/openCenter-gitops-base",
+         "ref": "main"},
+        {"name": "kubespray", "url": "https://github.com/kubernetes-sigs/kubespray.git", "ref": "v2.31.0"},
+    ]}))
+    lock = tmp_path / "services.lock.json"
+    commit = "2a3a573c86f6f101fc19ac93e5b9a319d31a73a4"
+    lock.write_text(json.dumps({"gitops_base": {
+        "url": "https://github.com/opencenter-cloud/openCenter-gitops-base.git", "ref": "2026.03-rc05",
+        "kind": "tag", "commit": commit}}))
+
+    repos = ZarfGenerator(sample_config, services_lock=lock)._create_repos_component()["repos"]
+    assert repos == [
+        "https://github.com/kubernetes-sigs/kubespray.git@v2.31.0",
+        f"https://github.com/opencenter-cloud/openCenter-gitops-base.git@{commit}",
+    ]
+
+
+def test_profile_packages_split_bastion_and_services(sample_config, tmp_path):
+    """Bastion package (files only, no cluster) also carries charts; services package is images/repos."""
+    import json
+
+    services = tmp_path / "build" / "services"
+    services.mkdir(parents=True)
+    commit = "2a3a573c86f6f101fc19ac93e5b9a319d31a73a4"
+    lock = services / "services.lock.json"
+    lock.write_text(json.dumps({
+        "images": ["quay.io/b/c:2", "quay.io/a/b:1", "docker.io/busybox:latest@sha256:" + "a" * 64],
+        "floating_pins": {"docker.io/busybox:latest": "docker.io/busybox:latest@sha256:" + "a" * 64},
+        "gitops_base": {"url": "https://github.com/opencenter-cloud/openCenter-gitops-base.git",
+                        "ref": "2026.03-rc05", "kind": "tag", "commit": commit},
+        "zarf": {"version": "1.0.1", "init_package": "zarf-init-amd64-v1.0.1.tar.zst"},
+        "bastion_images": [{"name": "gitea", "file": "gitea.tar"}],
+    }))
+
+    paths = ZarfGenerator(sample_config, services_lock=lock).generate_profile_packages(
+        tmp_path / "build" / "zarf", project_root=tmp_path)
+    bastion = yaml.safe_load(paths["bastion"].read_text())
+    services_pkg = yaml.safe_load(paths["services"].read_text())
+
+    assert bastion["metadata"]["name"] == "opencenter-airgap-bastion"
+    assert all("images" not in c and "repos" not in c for c in bastion["components"])
+    names = [c["name"] for c in bastion["components"]]
+    assert names == ["bootstrap-tools", "terraform-providers", "kubespray-core", "oc-tools",
+                     "oc-bastion-images", "oc-cluster-files", "deploy-cluster"]
+    for component in bastion["components"]:
+        for entry in component.get("files", []):
+            assert Path(entry["source"].rstrip("/")).is_absolute(), entry
+    tools = {f["target"] for f in next(c for c in bastion["components"] if c["name"] == "oc-tools")["files"]}
+    assert {"/opt/opencenter/bin/opencenter", "/opt/opencenter/bin/zarf",
+            "/opt/opencenter/services/services.lock.json",
+            "/opt/opencenter/zarf/zarf-init-amd64-v1.0.1.tar.zst"} <= tools
+    deploy_cmds = [a["cmd"] for a in bastion["components"][-1]["actions"]["onDeploy"]["after"]]
+    assert deploy_cmds == ["/opt/opencenter/scripts/bastion/setup-bastion.sh",
+                           "/opt/opencenter/scripts/bastion/start-gitea.sh"]
+
+    assert services_pkg["metadata"]["name"] == "opencenter-airgap-services"
+    comps = {c["name"]: c for c in services_pkg["components"]}
+    assert comps["oc-images"]["images"] == [
+        "docker.io/busybox:latest", "docker.io/busybox:latest@sha256:" + "a" * 64,
+        "quay.io/a/b:1", "quay.io/b/c:2"]
+    assert comps["oc-gitops-base"]["repos"] == [
+        "https://github.com/opencenter-cloud/openCenter-gitops-base.git@2026.03-rc05"]
+    assert "oc-charts" not in comps
+    cluster_files = next(c for c in bastion["components"] if c["name"] == "oc-cluster-files")["files"]
+    assert {f["target"] for f in cluster_files} >= {"/opt/opencenter/services/charts/",
+                                                  "/opt/opencenter/cluster-assets/"}
+
+
+def test_custom_install_path_is_applied_everywhere(sample_config):
+    generator = ZarfGenerator(sample_config, install_path="/srv/oc")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        output_path = Path(tmpdir) / "zarf.yaml"
+        generator.generate(output_path)
+        text = output_path.read_text()
+        assert "/opt/opencenter" not in text
+        assert "/srv/oc/offline/" in text
+        assert "/srv/oc/venv" in text
+
+
+def test_deploy_scripts_are_packaged(generator):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        output_path = Path(tmpdir) / "zarf.yaml"
+        generator.generate(output_path)
+        manifest = yaml.safe_load(output_path.read_text())
+        bootstrap = next(c for c in manifest["components"] if c["name"] == "bootstrap-tools")
+        assert {
+            "source": "scripts/deploy/",
+            "target": "/opt/opencenter/scripts/",
+            "executable": True,
+        } in bootstrap["files"]
+
+
 def test_required_components_marked_required(generator):
     """Test that required components are marked as required."""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -341,14 +526,16 @@ def test_terraformrc_command_format(generator):
     assert "EOF" in cmd
     assert "plugin_cache_dir" in cmd
     assert "filesystem_mirror" in cmd
-    assert "###ZARF_VAR_INSTALL_PATH###" in cmd
+    assert 'path    = "/opt/opencenter/terraform-mirror"' in cmd
+    assert "###" not in cmd
 
 
 def test_image_load_command_format(generator):
     """Test that image load command is properly formatted."""
     cmd = generator._create_image_load_command()
 
-    assert "###ZARF_VAR_INSTALL_PATH###/images" in cmd
+    assert "/opt/opencenter/images" in cmd
+    assert "###" not in cmd
     assert "podman" in cmd
     assert "registry:2.8.3" in cmd
     assert "load-push-all-images.sh" in cmd
