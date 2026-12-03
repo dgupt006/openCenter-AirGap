@@ -232,7 +232,7 @@ See [Architecture Overview](docs/explanation/architecture/architecture-overview.
 - **Monitoring**: Prometheus v2.48.0, Grafana 10.2.0
 - **Certificates**: cert-manager v1.13.0
 
-All versions pinned in `config/versions.env`. See [Version Management](docs/reference/version-management.md) (planned).
+Versions are pinned in the selected build profile and generated component manifest. See [Build Steps](docs/reference/build-steps.md) and [Component Manifest Schema](docs/reference/component-manifest-schema.md).
 
 ## Project Status
 
@@ -293,11 +293,7 @@ See [System Requirements](docs/reference/system-requirements.md) for detailed sp
 - Secrets managed via file-based injection (never in git)
 - Trivy scanning for CVEs (policy: fail on HIGH/CRITICAL)
 
-See [SECURITY.md](SECURITY.md) for vulnerability reporting and [Secrets Management](docs/reference/secrets-management.md) (planned) for handling credentials.
-
-## License
-
-See [LICENSE](LICENSE) file.
+See [SECURITY.md](SECURITY.md) for vulnerability reporting. Keep credentials outside the repository and provide them through the deployment secret mechanism.
 
 ## Support
 

@@ -207,6 +207,5 @@ chmod +x verify.sh
 
 ## See Also
 
-- [Security Scanning Reference](../reference/security-scanning.md)
-- [Secrets Management](../reference/secrets-management.md)
+- [System Requirements](../reference/system-requirements.md)
 - [Troubleshooting](../reference/troubleshooting.md)

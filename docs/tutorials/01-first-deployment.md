@@ -37,13 +37,14 @@ Build and deploy an air-gapped Kubernetes cluster from scratch. You'll create a 
 On your build host:
 
 ```bash
-git clone https://github.com/your-org/opencenter-airgap.git
-cd opencenter-airgap
+git clone https://github.com/opencenter-cloud/openCenter-AirGap.git
+cd openCenter-AirGap
 ```
 
 Review the component manifest:
 
 ```bash
+opencenter-airgap init
 cat config/components.yaml
 ```
 
@@ -60,12 +61,12 @@ These versions are tested together. Don't change them unless you're troubleshoot
 ## Step 2: Run the Build
 
 ```bash
-python3 -m opencenter_build build --config config/components.yaml
+opencenter-airgap build
 ```
 
 This takes 30-45 minutes. It will:
 
-1. Clone kubespray-offline
+1. Collect the pinned Kubespray offline payload and other dependencies
 2. Download container images (~15GB)
 3. Download OS packages (~8GB)
 4. Download Python wheels (~500MB)
@@ -88,6 +89,9 @@ You should see:
 Verify integrity:
 
 ```bash
+opencenter-airgap verify dist/zarf-package-*.tar.zst \
+  --manifest dist/artifact-manifest.json
+
 zarf package inspect dist/zarf-package-*.tar.zst --sbom
 ```
 
@@ -129,7 +133,7 @@ This takes 10-15 minutes.
 
 ## Step 6: Prepare Cluster Nodes
 
-Create an inventory file on the bastion:
+Use the existing OpenStack inventory or create a deployment inventory on the bastion. The deployment scripts accept either an inventory path or a node definition, depending on the deployment mode.
 
 ```bash
 cat > /opt/opencenter/kubespray/inventory/mycluster/inventory.yml <<EOF
@@ -165,20 +169,21 @@ EOF
 
 Replace the IPs with your actual node addresses.
 
-Configure nodes to use bastion repositories:
+Configure nodes to use bastion repositories. The script also performs the node-preparation and offline-repository steps required by the selected deployment mode:
 
 ```bash
-cd /opt/opencenter/playbook
-ansible-playbook -i ../kubespray/inventory/mycluster/inventory.yml offline-repo.yml
+/opt/opencenter/scripts/deploy/configure_nodes_offline.sh \
+  --bastion-ip <bastion-ip> \
+  --inventory-path /opt/opencenter/kubespray/inventory/mycluster
 ```
-
-This configures apt and pip on each node to pull from the bastion instead of the internet.
 
 ## Step 7: Deploy Kubernetes
 
 ```bash
-cd /opt/opencenter/kubespray
-ansible-playbook -i inventory/mycluster/inventory.yml cluster.yml
+/opt/opencenter/scripts/deploy/deploy_kubespray.sh \
+  --mode baremetal \
+  --bastion-ip <bastion-ip> \
+  --inventory-path /opt/opencenter/kubespray/inventory/mycluster
 ```
 
 This takes 20-30 minutes. Kubespray will:
@@ -236,16 +241,14 @@ Run these checks:
 
 ```bash
 # All nodes ready
-kubectl get nodes | grep -c Ready
-# Should output: 3
+/opt/opencenter/scripts/deploy/verify_cluster_health.sh
 
 # Core pods running
 kubectl get pods -n kube-system | grep -c Running
 # Should be > 10
 
-# FluxCD reconciling
-kubectl get kustomizations -n flux-system
-# Should show "Applied" status
+# Install or reconcile FluxCD
+/opt/opencenter/scripts/deploy/install_fluxcd.sh
 
 # Registry accessible from nodes
 ssh node1 "curl -s http://bastion-ip:5000/v2/_catalog | jq '.repositories | length'"
@@ -261,14 +264,14 @@ ssh node1 "curl -s http://bastion-ip:5000/v2/_catalog | jq '.repositories | leng
 
 ## Next Steps
 
-- Add a custom Helm chart: [Custom Component Tutorial](02-custom-component.md)
-- Deploy to OpenStack VMs: [OpenStack Deployment Tutorial](03-openstack-deployment.md)
+- Review the [component manifest schema](../reference/component-manifest-schema.md) before adding custom components.
+- Review the [system requirements](../reference/system-requirements.md) before moving to an OpenStack deployment.
 - Explore component manifest options: [Component Manifest Reference](../reference/component-manifest-schema.md)
 - Understand the architecture: [Architecture Overview](../explanation/architecture/architecture-overview.md)
 
 ## Troubleshooting
 
-**Build fails with "connection timeout"**: Check firewall rules. See [Firewall Whitelist](../reference/firewall-whitelist.md).
+**Build fails with "connection timeout"**: Check that the build host can reach the configured artifact and source repositories. See [System Requirements](../reference/system-requirements.md).
 
 **Zarf deploy fails with "disk space"**: Bastion needs 100GB free. Check with `df -h /opt`.
 

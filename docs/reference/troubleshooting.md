@@ -43,7 +43,7 @@ Add retry with backoff (automatic in v1.1.0+):
 opencenter-build build --config components.yaml --retry 5 --backoff exponential
 ```
 
-See [Firewall Whitelist](firewall-whitelist.md) for required endpoints.
+See [Firewall and Proxy Considerations](system-requirements.md#firewall-and-proxy-considerations) for required endpoints.
 
 ### Disk Space Exhausted
 
