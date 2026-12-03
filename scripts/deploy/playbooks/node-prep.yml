@@ -17,7 +17,12 @@
 #    route for 169.254.1.1 on the primary interface fixes this without adding
 #    any egress path. Persisted via a netplan drop-in when netplan is in use.
 #
-# 3. Site DNS domains (optional)
+# 3. Cluster host names
+#    Install an /etc/hosts block for every inventory node before Kubespray.
+#    This keeps sudo and kubeadm independent of DNS while the cluster and its
+#    DNS services are being bootstrapped.
+#
+# 4. Site DNS domains (optional)
 #    When airgap_site_dns (a nameserver) and airgap_site_dns_domains (the
 #    cluster domain, internal endpoint names, ...) are set, systemd-resolved
 #    routes exactly those domains to the site DNS. Pods using the host network
@@ -40,6 +45,16 @@
     airgap_site_dns_domains: []
     airgap_apt_disabled_dir: /etc/apt/sources.list.d.airgap-disabled
   tasks:
+    - name: Install cluster host mappings before bootstrap
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} OPENCENTER AIRGAP CLUSTER HOSTS"
+        block: |-
+          {% for host in groups['k8s_cluster'] | default([]) %}
+          {{ hostvars[host].ansible_host | default(host) }} {{ host }}
+          {% endfor %}
+        mode: "0644"
+
     - name: Detect OS family
       ansible.builtin.setup:
         gather_subset: ["!all", "!min", "distribution"]
@@ -156,3 +171,11 @@
             name: systemd-resolved
             state: restarted
           when: airgap_resolved_dropin is changed
+
+        - name: Verify the site DNS answers before Kubernetes bootstrap
+          ansible.builtin.command:
+            argv:
+              - getent
+              - ahostsv4
+              - "{{ airgap_site_dns_domains | first }}"
+          changed_when: false
