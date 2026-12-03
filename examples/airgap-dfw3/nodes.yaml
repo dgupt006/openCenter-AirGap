@@ -1,0 +1,11 @@
+# Existing VMs for deploy_cluster.sh. name must match the OpenStack server name
+# (the CCM maps nodes to instances by name); id is the server ID, as the
+# openstack-nova module would output it.
+control_plane:
+  - {name: opencenter-airgap-cp0-dfw3, id: b9ad326d-d855-40bc-abb9-e847d16f5b32, ip: 10.253.0.11}
+  - {name: opencenter-airgap-cp1-dfw3, id: 805d8cfd-2891-41a8-8071-0825363c9ca4, ip: 10.253.0.12}
+  - {name: opencenter-airgap-cp2-dfw3, id: 5e54a0f2-978b-4b0e-ace7-08a750232edc, ip: 10.253.0.13}
+workers:
+  - {name: opencenter-airgap-wn0-dfw3, id: 31bf6705-2fe2-4010-b676-9eba64c1dc40, ip: 10.253.0.14}
+  - {name: opencenter-airgap-wn1-dfw3, id: 45dbcf9e-5fec-44a0-8702-a53ef8f3d0d3, ip: 10.253.0.15}
+  - {name: opencenter-airgap-wn2-dfw3, id: 4c2d5252-6a05-43de-968b-ca2695025899, ip: 10.253.0.16}
