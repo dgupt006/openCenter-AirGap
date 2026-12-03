@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Render the Kubespray inventory exactly as openCenter-cli does, for existing VMs.
+
+openCenter-cli (provider openstack) runs OpenTofu on the cluster's main.tf: the
+``openstack-nova`` module creates the VMs and its outputs feed gitops-base's
+``kubespray-cluster`` module, which renders the inventory (hosts, group_vars,
+k8s_hardening.yml). The air gap uses VMs that already exist, so this keeps the
+CLI-rendered ``locals`` and ``kubespray-cluster`` call unchanged and replaces
+only the nova outputs with the given nodes and API VIP:
+
+  master_nodes / worker_nodes   -> the nodes file
+  k8s_api_ip / k8s_internal_ip  -> the VIP (no floating IP on a router-less subnet)
+  address_bastion               -> "" (the bastion runs Ansible itself)
+
+It writes a small OpenTofu working directory; deploy_cluster.sh applies it
+offline (bundled module and provider mirror).
+
+Usage: render_kubespray_inventory.py --cli-main-tf <infrastructure/clusters/<c>/main.tf>
+         --module-dir <cluster-assets/kubespray-module> --nodes nodes.yaml --vip 10.253.0.5
+         --ssh-key ~/.ssh/key --out <workdir>
+nodes.yaml: {control_plane: [{name, ip}], workers: [{name, ip}]}
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+import yaml
+
+NOVA = "module.openstack-nova"
+
+
+class RenderError(RuntimeError):
+    pass
+
+
+def block(text: str, header: str) -> str:
+    """Return the top-level HCL block starting with ``header`` (brace matched)."""
+    start = text.find(header)
+    if start < 0:
+        raise RenderError(f"block not found: {header}")
+    depth, i = 0, text.index("{", start)
+    while i < len(text):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+        i += 1
+    raise RenderError(f"unbalanced block: {header}")
+
+
+def replace_call(text: str, key: str, replacement: str) -> str:
+    """Replace ``key = <expression>`` where the expression may span lines (paren matched)."""
+    m = re.search(rf"^(\s*{re.escape(key)}\s*=\s*)", text, re.M)
+    if not m:
+        raise RenderError(f"{key} not found in kubespray-cluster")
+    i, depth = m.end(), 0
+    while i < len(text):
+        c = text[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "\n" and depth == 0:
+            break
+        i += 1
+    return text[:m.end()] + replacement + text[i:]
+
+
+def hcl_nodes(nodes: list[dict[str, str]]) -> str:
+    # id: the server ID on OpenStack (openstack-nova output), any stable ID otherwise.
+    items = [f'{{ id = {json.dumps(n.get("id", n["name"]))}, name = {json.dumps(n["name"])}, '
+             f'access_ip_v4 = {json.dumps(n["ip"])}, ip = {json.dumps(n["ip"])} }}' for n in nodes]
+    return "[\n    " + ",\n    ".join(items) + "\n  ]"
+
+
+def render(cli_main_tf: Path, module_dir: Path, nodes: dict, vip: str, ssh_key: str) -> str:
+    text = cli_main_tf.read_text()
+    local_blocks = []
+    rest = text
+    while (idx := rest.find("locals {")) >= 0:
+        b = block(rest, "locals {")
+        local_blocks.append(b)
+        rest = rest[idx + len(b):]
+    if not local_blocks:
+        raise RenderError("no locals block in the CLI main.tf")
+    for b in local_blocks:
+        if NOVA in b:
+            raise RenderError("CLI locals reference the openstack-nova module; not supported for existing VMs")
+
+    ks = block(text, 'module "kubespray-cluster"')
+    ks = re.sub(r'^(\s*source\s*=\s*)".*"', lambda m: f'{m.group(1)}{json.dumps(str(module_dir.resolve()))}', ks,
+                count=1, flags=re.M)
+    ks = replace_call(ks, "master_nodes", "local.airgap_master_nodes")
+    ks = replace_call(ks, "worker_nodes", "local.airgap_worker_nodes")
+    ks = replace_call(ks, "k8s_api_ip", "local.airgap_api_vip")
+    ks = replace_call(ks, "k8s_internal_ip", "local.airgap_api_vip")
+    ks = replace_call(ks, "address_bastion", '""')
+    if NOVA in ks:
+        left = sorted(set(re.findall(rf"{re.escape(NOVA)}\.\w+", ks)))
+        raise RenderError(f"unhandled openstack-nova outputs in kubespray-cluster: {left}")
+    if not re.search(r"^\s*ssh_key_path\s*=", ks, re.M):
+        ks = ks.rstrip()[:-1].rstrip() + f"\n  ssh_key_path = {json.dumps(ssh_key)}\n}}"
+
+    airgap_locals = (
+        "# Existing VMs (air gap): replaces the openstack-nova outputs.\n"
+        "locals {\n"
+        f"  airgap_api_vip = {json.dumps(vip)}\n"
+        f"  airgap_master_nodes = {hcl_nodes(nodes['control_plane'])}\n"
+        f"  airgap_worker_nodes = {hcl_nodes(nodes.get('workers') or [])}\n"
+        "}\n"
+    )
+    outputs = (
+        'output "k8s_api_address" { value = module.kubespray-cluster.k8s_api_address }\n'
+        'output "k8s_api_port" { value = module.kubespray-cluster.k8s_api_port }\n'
+        'output "inventory_path" { value = module.kubespray-cluster.inventory_path }\n'
+    )
+    header = f"# Generated by render_kubespray_inventory.py from {cli_main_tf} (openCenter-cli render).\n"
+    return header + "\n".join(local_blocks) + "\n" + airgap_locals + ks + "\n" + outputs
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--cli-main-tf", type=Path, required=True)
+    p.add_argument("--module-dir", type=Path, required=True)
+    p.add_argument("--nodes", type=Path, required=True)
+    p.add_argument("--vip", required=True)
+    p.add_argument("--ssh-key", required=True)
+    p.add_argument("--out", type=Path, required=True)
+    a = p.parse_args(argv)
+    try:
+        nodes = yaml.safe_load(a.nodes.read_text()) or {}
+        if not nodes.get("control_plane"):
+            raise RenderError(f"{a.nodes}: control_plane nodes are required")
+        for n in (nodes.get("control_plane") or []) + (nodes.get("workers") or []):
+            if not (n.get("name") and n.get("ip")):
+                raise RenderError(f"{a.nodes}: every node needs name and ip")
+        main_tf = render(a.cli_main_tf, a.module_dir, nodes, a.vip, a.ssh_key)
+    except (OSError, yaml.YAMLError, RenderError) as exc:
+        print(f"render_kubespray_inventory: {exc}", file=sys.stderr)
+        return 2
+    a.out.mkdir(parents=True, exist_ok=True)
+    (a.out / "main.tf").write_text(main_tf)
+    variables = a.cli_main_tf.parent / "variables.tf"
+    if variables.exists():
+        (a.out / "variables.tf").write_text(variables.read_text())
+    print(f"wrote {a.out / 'main.tf'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
