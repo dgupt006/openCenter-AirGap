@@ -77,8 +77,8 @@ class BuildProfile:
     #: Calico installed by the bastion the way openCenter-cli installs it
     #: (tigera-operator Helm chart + operator CRDs); images go in extra_images.
     calico_version: str = "3.31.6"
-    #: openstack/ansible-hardening branch openCenter-cli clones for OS hardening.
-    ansible_hardening_ref: str = "stable/2025.1"
+    #: Immutable openstack/ansible-hardening tag used for OS hardening.
+    ansible_hardening_ref: str = "2025.1-eom"
     #: Images run as containers on the bastion itself (Git server, DNS, ...).
     #: Shipped as tarballs in the bastion package, pinned by digest at build.
     bastion_images: dict[str, str] = field(
